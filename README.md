@@ -8,8 +8,7 @@
 
 A native desktop client written in Rust. It opens in a blink, stays tiny in memory, and gets out of your way.
 
-[![Downloads](https://img.shields.io/github/downloads/xScropy/rustywhats/total?style=flat-square&label=downloads&color=D9481C)](https://github.com/xScropy/rustywhats/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-1D2A3A?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-D9481C?style=flat-square)](LICENSE)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-1D2A3A?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![Windows 10 and 11](https://img.shields.io/badge/windows-10%20%7C%2011-1D2A3A?style=flat-square)](#install)
 [![Unofficial](https://img.shields.io/badge/client-unofficial-6B7480?style=flat-square)](#before-you-link-your-phone)
