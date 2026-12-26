@@ -86,8 +86,10 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 </table>
 
 <div align="center">
-<img src="docs/menu.png" width="49%" alt="Marked words and the right-click menu">
-<img src="docs/search.png" width="49%" alt="Search inside a chat, with a calendar">
+<img src="docs/quote-part.png" width="49%" alt="Copy or quote just the words you mean: marked words and the right-click menu">
+<img src="docs/search.png" width="49%" alt="Search inside a chat, or jump to any day with the calendar">
+<img src="docs/folders.png" width="49%" alt="Folders, filters and drafts that stay with their chat">
+<img src="docs/groups.png" width="49%" alt="Manage a group: members, admins, name and invite link">
 </div>
 
 ## Before you link your phone
