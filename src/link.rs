@@ -157,6 +157,8 @@ pub enum Command {
     /// `video` turns the camera on for a video call.
     Answer { id: String, video: bool },
     Camera(bool),
+    /// Turns the other side's picture a quarter to the right.
+    TurnPicture,
     /// Ends a call, or declines one that rings.
     HangUp { id: String },
     Mute(bool),

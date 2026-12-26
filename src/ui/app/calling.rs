@@ -136,6 +136,7 @@ impl App {
                     self.open_person(jid);
                 }
             }
+            calls::Press::Turn => self.tell(Command::TurnPicture),
             calls::Press::Answer { .. } | calls::Press::HangUp | calls::Press::Mute | calls::Press::Camera => {
                 let Some(call) = self.call.as_mut().filter(|call| !call.is_over()) else { return };
                 let id = call.id.clone();

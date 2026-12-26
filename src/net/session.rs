@@ -448,6 +448,7 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
             });
         }
         Command::Camera(on) => calls::camera(shared, on),
+        Command::TurnPicture => calls::turn(shared),
         Command::Answer { id, video } => {
             let (shared, client) = (shared.clone(), client.clone());
             tokio::spawn(async move {

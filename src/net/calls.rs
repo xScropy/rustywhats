@@ -249,6 +249,14 @@ pub(super) fn camera(shared: &Shared, on: bool) {
     }
 }
 
+/// Turns the other side's picture in the running call.
+pub(super) fn turn(shared: &Shared) {
+    let asks = shared.call.lock().ok().and_then(|live| live.as_ref()?.asks.clone());
+    if let Some(asks) = asks {
+        let _ = asks.send(Ask::Turn);
+    }
+}
+
 /// What goes along with a call while it runs.
 struct Running {
     sound: Sound,

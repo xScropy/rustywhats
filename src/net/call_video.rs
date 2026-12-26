@@ -2,7 +2,7 @@
 //! it, and closes as soon as it is turned off or the call ends.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tokio::sync::mpsc::UnboundedSender;
 use whatsapp_rust::voip::{CallEvent, CallHandle, KeyframeUrgency, TimedVideoFrame, VideoFrame, VideoSource, VideoState, VideoUpgradeToken};
@@ -15,6 +15,8 @@ use crate::live_video::{self, Camera, Quality, Received};
 /// What the user, or the camera itself, asks of a call that is running.
 pub(super) enum Ask {
     Camera(bool),
+    /// Turns the other side's picture a quarter to the right.
+    Turn,
     /// The camera failed; its reason has been shown.
     CameraLost,
     /// The other side's picture cannot go on without a whole one.
@@ -42,11 +44,13 @@ pub(super) struct Video {
     request: Option<VideoUpgradeToken>,
     quality: Quality,
     shown: Pictures,
+    /// Quarters the user turned the other side's picture by.
+    turned: Arc<AtomicU8>,
 }
 
 impl Video {
     pub fn new(shared: Arc<Shared>, asks: UnboundedSender<Ask>) -> Self {
-        Self { shared, asks, camera: None, request: None, quality: Quality::new(), shown: Pictures::default() }
+        Self { shared, asks, camera: None, request: None, quality: Quality::new(), shown: Pictures::default(), turned: Arc::default() }
     }
 
     /// Whether either side has shown a picture.
@@ -91,11 +95,11 @@ impl Video {
             },
         );
         self.camera = camera.ok();
-        let (shared, waiting) = (self.shared.clone(), arriving.clone());
+        let (shared, waiting, turned) = (self.shared.clone(), arriving.clone(), self.turned.clone());
         live_video::watch(
             move || {
                 let VideoFrame { data, orientation, .. } = arriving.recv_blocking().ok()?;
-                Some(Received { data, turns: orientation })
+                Some(Received { data, turns: live_video::upright(orientation, turned.load(Ordering::Relaxed)) })
             },
             move || !waiting.is_empty(),
             move |picture| (shared.notify)(Update::Picture { mine: false, picture }),
@@ -124,6 +128,9 @@ impl Video {
                 if handle.stop_video().await.is_err() {
                     self.shared.diary.note(format_args!("the other side was not told the camera is off"));
                 }
+            }
+            Ask::Turn => {
+                self.turned.fetch_add(1, Ordering::Relaxed);
             }
             Ask::Whole => handle.request_peer_keyframe(KeyframeUrgency::Immediate),
             _ => {}

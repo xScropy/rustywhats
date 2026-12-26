@@ -533,6 +533,13 @@ fn explain(error: &windows::core::Error) -> String {
     }
 }
 
+/// Quarter turns clockwise that put a received picture upright. WhatsApp
+/// counts them the other way round: its 3 is a quarter to the right. `more`
+/// is what the user turned it by hand.
+pub fn upright(orientation: u8, more: u8) -> u8 {
+    (4 - orientation % 4 + more % 4) % 4
+}
+
 /// One packed picture from the other side.
 pub struct Received {
     pub data: Vec<u8>,
@@ -744,6 +751,18 @@ mod tests {
         assert!(took >= 850, "about 15 a second: 15 in {took} ms");
         assert!(is_start(&first[0].0));
         assert_eq!(mirror.recv().unwrap(), (320, 180));
+    }
+
+    #[test]
+    fn a_phone_held_upright_is_shown_upright() {
+        assert_eq!([0, 1, 2, 3].map(|sent| upright(sent, 0)), [0, 3, 2, 1]);
+        assert_eq!((upright(3, 1), upright(1, 2), upright(0, 7)), (2, 1, 3));
+        // The sensor lies on its side: what was at the top is at its left.
+        let picture = Yuv { width: 4, height: 2, data: vec![235, 16, 16, 16, 235, 16, 16, 16, 128, 128, 128, 128] };
+        let shown = picture.picture(upright(3, 0), 1, false);
+        assert_eq!((shown.width, shown.height), (2, 4));
+        let bright: Vec<_> = shown.data.as_chunks::<4>().0.iter().map(|pixel| *pixel == [255; 4]).collect();
+        assert_eq!(bright, [true, true, false, false, false, false, false, false], "the top is at the top");
     }
 
     #[test]

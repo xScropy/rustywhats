@@ -64,6 +64,8 @@ pub enum Press {
     HangUp,
     Mute,
     Camera,
+    /// Turns the other side's picture.
+    Turn,
     /// Leaves the page; the call goes on.
     Close,
     /// Calls someone from the list again.
@@ -87,6 +89,7 @@ fn buttons(call: &LiveCall, area: Rect) -> Vec<(Rect, Press)> {
             &[Press::HangUp, Press::Answer { video: false }, Press::Answer { video: true }]
         }
         _ if call.is_ringing_here() => &[Press::HangUp, Press::Answer { video: false }],
+        Phase::Active { .. } if call.pictures.theirs => &[Press::Mute, Press::Camera, Press::Turn, Press::HangUp],
         Phase::Active { .. } => &[Press::Mute, Press::Camera, Press::HangUp],
         _ => &[Press::HangUp],
     };
@@ -154,6 +157,7 @@ pub fn paint_call(call: &LiveCall, canvas: &Canvas, engine: &TextEngine, images:
             Press::Camera if call.pictures.mine => (icon::VIDEO, on, "Camera is on"),
             Press::Camera if call.pictures.asked => (icon::VIDEO, (0x3C8C5A, 0xFFFFFF), "Turn on video"),
             Press::Camera => (icon::VIDEO, quiet, "Camera"),
+            Press::Turn => (icon::TURN, quiet, "Turn picture"),
             _ if call.is_ringing_here() => (icon::HANG_UP, (0xB83A32, 0xFFFFFF), "Decline"),
             _ => (icon::HANG_UP, (0xB83A32, 0xFFFFFF), "Hang up"),
         };
@@ -302,7 +306,8 @@ mod tests {
         assert_eq!(offers(false, true, Phase::Ringing, false), [Press::HangUp]);
         assert_eq!(offers(false, false, Phase::Calling, false), [Press::HangUp]);
         assert_eq!(offers(true, false, Phase::Active { since: 0 }, false), running);
-        assert_eq!(offers(true, true, Phase::Active { since: 0 }, true), running);
+        let seen = [Press::Mute, Press::Camera, Press::Turn, Press::HangUp];
+        assert_eq!(offers(true, true, Phase::Active { since: 0 }, true), seen, "only a picture can be turned");
         assert!(offers(true, true, Phase::Ended("Call ended".into()), true).is_empty());
     }
 }
