@@ -25,7 +25,7 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 
 | Measured on the built-in demo | |
 | --- | --- |
-| Start to usable window | **0.13 s** |
+| Start to usable window | **0.15 s** |
 | Memory when idle | **25 MB** |
 | Switching to another chat | **24 ms** |
 | Drawing a frame while scrolling | **7.8 ms** |
@@ -113,6 +113,8 @@ git clone https://github.com/xScropy/rustywhats
 cd rustywhats
 cargo run --release
 ```
+
+The first build compiles everything and can take ten minutes or more. After that it is quick.
 
 Then scan the code with your phone: **WhatsApp → Linked devices → Link a device**.
 
