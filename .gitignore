@@ -1,0 +1,7 @@
+/target
+/data
+/pictures
+*.db
+*.db-wal
+*.db-shm
+*.log

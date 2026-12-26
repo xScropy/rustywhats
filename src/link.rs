@@ -1,0 +1,277 @@
+//! What the window and the connection say to each other. Neither knows how the
+//! other works, so the window can be tested with a pretend connection.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::store::chats::ChatChange;
+use crate::store::news::News;
+use crate::store::statuses::Audience;
+use crate::store::sync::Unread;
+use crate::store::worker::Worker;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    /// Waiting for the phone to scan this code.
+    Link { code: String },
+    /// The codes ran out; [`Command::NewCode`] asks for more.
+    LinkExpired,
+    Online,
+    Offline,
+    /// WhatsApp no longer accepts this version of the library.
+    Outdated,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Update {
+    State(State),
+    /// Percentage of history received, when known.
+    History(Option<u32>),
+    /// New messages the user may want to be told about.
+    News(Vec<News>),
+    /// Chats or messages were added or changed.
+    Changed,
+    /// A message's file is on this computer and can be opened.
+    File { message_id: i64, path: PathBuf },
+    /// The address that lets people join a group.
+    InviteLink(String),
+    Presence { jid: String, online: bool, last_seen: i64 },
+    /// Someone types or records a voice message, or stopped.
+    Typing { chat: String, name: String, recording: Option<bool> },
+    /// A message to be seen once, ready to be shown.
+    Once { message_id: i64, path: PathBuf },
+    /// A sticker's sound is here.
+    Sound { message_id: i64, path: PathBuf },
+    /// It could not be downloaded.
+    NoFile { message_id: i64, reason: String },
+    /// A profile picture was received or changed.
+    Face { jid: String },
+    /// Details of a person or group, with the picture's file if there is one.
+    Profile { jid: String, picture: Option<String>, own: bool },
+    /// [`Command::Find`] found this person.
+    Found { jid: String },
+    /// Answers [`Command::Preview`].
+    Preview { address: String, card: Option<Card> },
+    /// A call began, moved on or ended.
+    Call(Call),
+    /// Which pictures a call has changed.
+    Pictures(Pictures),
+    /// A new picture from your camera or theirs.
+    Picture { mine: bool, picture: crate::live_video::Picture },
+    /// The microphone is not as the screen shows it.
+    Muted(bool),
+    /// Answers [`Command::Audience`]; nothing when the phone has not said.
+    Audience(Option<(Audience, Vec<String>)>),
+    /// Something the user should know.
+    Notice(String),
+}
+
+/// What the others in a chat see you doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    None,
+    Typing,
+    Recording,
+}
+
+/// The message being answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub message_id: i64,
+    /// The words of it that are meant, when not all are.
+    pub part: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupChange {
+    Rename(String),
+    Add(Vec<String>),
+    Remove(String),
+    /// Makes someone an admin, or no longer.
+    Admin(String, bool),
+    /// Asks for the invite link.
+    Link,
+    Leave,
+}
+
+pub enum Command {
+    /// `reply_to` is the message being answered, if any.
+    Send { chat_id: i64, text: String, reply_to: Option<Reply>, mentions: Vec<String>, card: Option<Card> },
+    /// Opens a page to make a card for its link.
+    Preview { address: String },
+    Voice { chat_id: i64, voice: Voice, reply_to: Option<Reply> },
+    Photo { chat_id: i64, photo: Photo, reply_to: Option<Reply> },
+    Document { chat_id: i64, document: Document, reply_to: Option<Reply> },
+    Video { chat_id: i64, video: Video, reply_to: Option<Reply> },
+    Sticker { chat_id: i64, sticker: Sticker, reply_to: Option<Reply> },
+    /// An empty `emoji` takes your reaction back.
+    React { message_id: i64, emoji: String },
+    Edit { message_id: i64, text: String },
+    Star { message_id: i64, on: bool },
+    /// Pins a message for everyone, for so many seconds; none unpins it.
+    Pin { message_id: i64, seconds: u32 },
+    /// Sends copies of a message to other chats.
+    /// `plain` sends them as if written anew, without saying "forwarded".
+    Forward { messages: Vec<i64>, chats: Vec<i64>, plain: bool },
+    /// Asks who is in a group, unless that was done lately.
+    Members { chat_id: i64 },
+    /// Deletes one of your messages for everyone.
+    Revoke { message_id: i64 },
+    /// Asks for someone's details and full-size picture.
+    Profile { jid: String },
+    SetName(String),
+    SetAbout(String),
+    /// Your new profile picture, a square JPEG.
+    SetPicture(Vec<u8>),
+    RemovePicture,
+    /// Looks up "@username", "@username key" or a phone number.
+    Find { query: String },
+    /// Looks for a newer profile picture.
+    Picture { jid: String },
+    /// Pins, mutes, archives or blocks a chat, on your phone too.
+    Chat { chat_id: i64, change: ChatChange },
+    Group { chat_id: i64, change: GroupChange },
+    SaveContact { jid: String, name: String },
+    /// `most` is how many answers one may choose; 0 for any number.
+    Poll { chat_id: i64, question: String, answers: Vec<String>, most: u32 },
+    /// Asks to hear when this person comes and goes.
+    Watch { jid: String },
+    Activity { chat_id: i64, activity: Activity },
+    /// Opens a message that may be seen once.
+    Once { message_id: i64 },
+    /// Chooses options of a poll, by their places; none takes a vote back.
+    Vote { message_id: i64, choices: Vec<usize> },
+    /// Downloads the sound of a sticker.
+    Sound { message_id: i64 },
+    /// Downloads a message's file. When `asked` for by the user, the phone is
+    /// asked to upload one again that WhatsApp no longer has.
+    Fetch { message_id: i64, asked: bool },
+    /// Tells the senders that you have read these messages.
+    Read { chat_id: i64, messages: Vec<Unread> },
+    /// Whether the window is in use. You appear online only while it is.
+    Active(bool),
+    /// Calls one person.
+    Call { jid: String, video: bool },
+    /// `video` turns the camera on for a video call.
+    Answer { id: String, video: bool },
+    Camera(bool),
+    /// Ends a call, or declines one that rings.
+    HangUp { id: String },
+    Mute(bool),
+    /// Posts a status for these people.
+    Post { post: Post, audience: Audience, people: Vec<String> },
+    /// Asks who the phone lets see statuses.
+    Audience,
+    /// Stops a scheduled message.
+    Unschedule { id: i64 },
+    /// Looks at the scheduled messages now rather than in a few seconds.
+    Scheduled,
+    NewCode,
+    Unlink,
+    Stop,
+}
+
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub path: PathBuf,
+    pub caption: String,
+    pub preview: Vec<u8>,
+    pub seconds: u32,
+    pub width: u32,
+    pub height: u32,
+    pub size: u64,
+}
+
+/// What is shown under a link.
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub title: String,
+    pub detail: String,
+    /// From the page, any size and kind; a small JPEG once made ready.
+    pub picture: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub id: String,
+    pub jid: String,
+    pub incoming: bool,
+    pub video: bool,
+    pub phase: Phase,
+}
+
+/// The pictures in a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pictures {
+    pub mine: bool,
+    pub theirs: bool,
+    /// They would like to see each other.
+    pub asked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Calling,
+    Ringing,
+    Connecting,
+    /// Both sides are connected, since this moment.
+    Active { since: i64 },
+    /// Over, with a word on why.
+    Ended(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Post {
+    /// `tint` is the ground colour, 0xAARRGGBB.
+    Text { text: String, tint: u32 },
+    Photo(Photo),
+    Video(Video),
+}
+
+#[derive(Clone, Debug)]
+pub enum Sticker {
+    /// One that came with an earlier message.
+    Again { message_id: i64 },
+    /// One just made here.
+    New { path: PathBuf },
+}
+
+/// Any file, sent as it is.
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub caption: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Photo {
+    pub path: PathBuf,
+    pub caption: String,
+    pub preview: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Voice {
+    pub path: PathBuf,
+    pub seconds: u32,
+    pub waveform: Vec<u8>,
+}
+
+/// How files begin that may be seen once. They go when they are closed, or
+/// when RustyWhats next starts.
+pub const ONCE_FILE: &str = "once-";
+
+pub type Notify = Arc<dyn Fn(Update) + Send + Sync>;
+
+pub trait Backend {
+    fn send(&self, command: Command);
+}
+
+/// Starts a connection once the window exists.
+pub type Connect = Box<dyn FnOnce(Arc<Worker>, Notify) -> std::io::Result<Box<dyn Backend>>>;

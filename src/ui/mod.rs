@@ -1,0 +1,36 @@
+//! The Windows interface: Win32 windows drawn with Direct2D and DirectWrite.
+
+pub mod app;
+mod avatar;
+mod calls;
+mod canvas;
+mod clock;
+pub mod composer;
+mod conversation;
+mod editor;
+mod emoji;
+mod emoji_art;
+mod emoji_font;
+mod filters;
+mod find;
+mod forward;
+mod gallery;
+mod group;
+mod images;
+mod info;
+mod later;
+mod link_panel;
+mod measure;
+mod menu;
+mod mention_list;
+mod player;
+mod poll;
+mod profile;
+mod rail;
+mod settings;
+mod sidebar;
+mod statuses;
+pub mod text;
+mod theme;
+mod tray;
+mod voice;
