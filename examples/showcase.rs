@@ -6,6 +6,7 @@
 use std::time::{Instant, SystemTime};
 
 use rustywhats::store::chats::ChatChange;
+use rustywhats::store::labels::QuickReply;
 use rustywhats::store::people::Picture;
 use rustywhats::store::sync::{ChatState, Incoming};
 use rustywhats::store::{Kind, Media, NewMessage, Quote, Status, Store};
@@ -177,8 +178,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     (file.media.name, file.media.size) = ("Brand guidelines v3.pdf".into(), 4_820_000);
     let mut link = say(DESIGN, ME, 130, "Notes from today: https://example.com/notes");
     (link.media.title, link.media.detail) = ("Design review, week 52".into(), "Decisions, owners and open questions".into());
-    let design = [file, say(DESIGN, 3, 160, "Looks *great*. The new palette is so much calmer."), link];
+    let mut quiz = say(DESIGN, 1, 110, "Which font is in the new logo?");
+    quiz.kind = Kind::Poll;
+    quiz.media.extra = "1 2\nInter\nSource Sans\nOutfit".into();
+    let quiz_id = quiz.remote_id.clone();
+    let mut event = say(DESIGN, 4, 90, "Launch party\n📍 Rooftop, 5th floor\nBring a friend");
+    event.kind = Kind::Event;
+    let evening = now / 86_400 * 86_400 + 4 * 86_400 + 17 * 3_600;
+    event.media.extra = format!("{evening}\n{}\n0", evening + 3 * 3_600);
+    let event_id = event.remote_id.clone();
+    let link_id = link.remote_id.clone();
+    let design = [file, say(DESIGN, 3, 160, "Looks *great*. The new palette is so much calmer."), link, quiz, event];
     store.save_history(DESIGN, true, &named("Design Team"), &design)?;
+
+    for (who, choice) in [("me", 0), (PEOPLE[3].0, 2), (PEOPLE[4].0, 2)] {
+        store.vote(DESIGN, &quiz_id, who, &[choice], now)?;
+    }
+    for (who, choice) in [("me", 0), (PEOPLE[1].0, 0), (PEOPLE[3].0, 1)] {
+        store.vote(DESIGN, &event_id, who, &[choice], now)?;
+    }
+    store.put_label("1", "Clients", 4)?;
+    store.put_label("2", "To do", 2)?;
+    store.set_labelled("1", DESIGN, "", true)?;
+    store.set_labelled("2", DESIGN, "", true)?;
+    store.set_labelled("2", DESIGN, &link_id, true)?;
+    store.keep_quick_reply(&QuickReply { id: "1".into(), shortcut: "address".into(), text: "12 River Street, second floor".into() })?;
+    store.keep_quick_reply(&QuickReply { id: "2".into(), shortcut: "thanks".into(), text: "Thank you! I will get back to you today.".into() })?;
 
     let last: [(usize, i64, &str, bool); 6] = [
         (0, 7, "See you at the station at 6 👋", true),
@@ -231,6 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let everyone: Vec<String> = PEOPLE.iter().map(|(jid, _)| jid.to_string()).collect();
     store.set_members(HIKERS, &everyone, &[])?;
     store.set_admins(HIKERS, &[PEOPLE[2].0.into()], Default::default())?;
+    store.set_about(HIKERS, "Every other Saturday, rain or shine.\nBring water, a jacket and something to share.", Default::default())?;
 
     let statuses = store.status_chat()?;
     let status = |who: usize, id: &str, ago: i64, text: &str, tint: u32| NewMessage {
@@ -245,6 +271,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     store.insert_messages(&[
         status(0, "s1", 40, "First day of the holidays 🎉", 0xFF8A_4B2A),
         status(4, "s2", 95, "Office move is done!", 0xFF24_696A),
+        NewMessage {
+            kind: Kind::Voice,
+            media: Media { seconds: 14, tint: 0xFF6E_4478, ..Default::default() },
+            ..status(1, "s3", 20, "", 0)
+        },
     ])?;
     if let Some(look) = std::env::args().nth(1) {
         store.set_setting("look", &look)?;

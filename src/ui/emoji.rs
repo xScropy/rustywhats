@@ -106,7 +106,7 @@ impl EmojiPanel {
     /// Sits above the message box.
     pub fn area(messages: Rect) -> Rect {
         let (width, height) = ((messages.width - 32.0).min(420.0), (messages.height - 16.0).min(330.0));
-        Rect { x: messages.x + 16.0, y: messages.bottom() - height - 4.0, width, height }
+        Rect { x: messages.x + messages.width - width - 16.0, y: messages.bottom() - height - 4.0, width, height }
     }
 
     /// Reactions are emoji only, so that panel has no tabs.

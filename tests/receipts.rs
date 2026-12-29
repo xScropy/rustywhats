@@ -64,6 +64,27 @@ fn group_members_are_split_into_read_received_and_waiting() {
 }
 
 #[test]
+fn reactions_say_who_made_them_on_anyones_message() {
+    let mut store = Store::in_memory().unwrap();
+    store.use_account(OWN).unwrap();
+    let mine = sent(&mut store, GROUP);
+    let chat_id = store.chat_id(GROUP).unwrap().unwrap();
+    let theirs = NewMessage { chat_id, sender: SARA.into(), remote_id: "2".into(), time: 2, text: "b".into(), ..Default::default() };
+    store.insert_messages(&[theirs]).unwrap();
+    let theirs = store.page(chat_id, None, 9).unwrap().iter().find(|message| message.id != mine).unwrap().id;
+    for (id, who, emoji, time) in [("1", SARA, "👍", 5), ("1", OMAR, "😂", 6), ("1", NOURA, "👍", 7), ("1", NOURA, "", 8), ("2", "me", "🙏", 9)] {
+        store.react(GROUP, id, who, emoji, time).unwrap();
+    }
+    let shown = |id| -> Vec<(String, String)> {
+        store.info(id).unwrap().reactions.into_iter().map(|one| (one.person.jid, one.text)).collect()
+    };
+    assert_eq!(shown(mine), [(OMAR.into(), "😂".into()), (SARA.into(), "👍".into())], "the latest first, without those taken back");
+    assert_eq!(shown(theirs), [(OWN.to_owned(), "🙏".to_owned())]);
+    let info = store.info(theirs).unwrap();
+    assert!(!info.mine && info.reactions[0].person.name() == "You");
+}
+
+#[test]
 fn a_group_message_is_read_only_when_everyone_has_read_it() {
     let mut store = Store::in_memory().unwrap();
     let id = sent(&mut store, GROUP);

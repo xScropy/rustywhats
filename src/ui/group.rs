@@ -22,6 +22,8 @@ pub enum Press {
     Rename,
     Link,
     Leave,
+    /// Description, rules and requests.
+    About,
     /// One of the members, by place in the list.
     Member(usize),
 }
@@ -80,6 +82,7 @@ impl GroupPage {
             (rights.add, icon::ADD, "Add", Press::Add),
             (rights.rename, icon::EDIT, "Rename", Press::Rename),
             (rights.admin, icon::LINK, "Invite", Press::Link),
+            (true, icon::DETAILS, "About", Press::About),
             (rights.known, icon::EXIT, "Leave", Press::Leave),
         ];
         let column = Self::column(area);
@@ -115,7 +118,7 @@ impl GroupPage {
         let target = &canvas.target;
         let face = Self::face(area);
         match self.picture.as_ref().and_then(|file| images.get(&Key::Portrait(file.clone()))) {
-            Some(picture) => canvas.picture(face, 18.0, picture)?,
+            Some(picture) => canvas.picture(face, face.width / 2.0, picture)?,
             None => avatar::paint(canvas, engine, images, &self.jid, &self.title, face)?,
         }
         let ground = Self::name_ground(area);
@@ -194,7 +197,7 @@ mod tests {
     fn page(rights: Rights) -> GroupPage {
         let member = |at: i32| Member { person: Person { jid: at.to_string(), ..Default::default() }, admin: at == 0 };
         let mut page = GroupPage::new(1, "1@g.us".into(), "أ".into());
-        page.group = Group { members: (0..40).map(member).collect(), rights };
+        page.group = Group { members: (0..40).map(member).collect(), rights, ..Default::default() };
         page
     }
 
@@ -204,9 +207,9 @@ mod tests {
 
     #[test]
     fn only_what_is_allowed_is_offered() {
-        assert_eq!(presses(&page(Rights::default())), [Press::Shared]);
-        assert_eq!(presses(&page(Rights { known: true, ..Default::default() })), [Press::Shared, Press::Leave]);
-        assert_eq!(presses(&page(ALL_RIGHTS)).len(), 5);
+        assert_eq!(presses(&page(Rights::default())), [Press::Shared, Press::About]);
+        assert_eq!(presses(&page(Rights { known: true, ..Default::default() })), [Press::Shared, Press::About, Press::Leave]);
+        assert_eq!(presses(&page(ALL_RIGHTS)).len(), 6);
     }
 
     #[test]

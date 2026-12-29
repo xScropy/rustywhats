@@ -3,6 +3,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::sync::Incoming;
+use crate::ui::clock;
 use super::{Kind, NewMessage, Result, Status, Store, insert};
 
 /// How late a message may leave without asking first.
@@ -46,9 +47,11 @@ pub struct Later {
     pub plan: Plan,
     pub remote_id: String,
     pub reveal_id: String,
+    /// Days after which it goes again; 0 for only once.
+    pub repeat: i64,
 }
 
-const COLUMNS: &str = "s.id, s.chat_id, c.jid, c.name, s.text, s.send_at, s.state, s.remote_id, s.reveal_id
+const COLUMNS: &str = "s.id, s.chat_id, c.jid, c.name, s.text, s.send_at, s.state, s.remote_id, s.reveal_id, s.repeat
      FROM scheduled s JOIN chats c ON c.id = s.chat_id";
 
 fn from_row(row: &rusqlite::Row) -> Result<Later> {
@@ -62,14 +65,30 @@ fn from_row(row: &rusqlite::Row) -> Result<Later> {
         plan: Plan::from_column(row.get(6)?),
         remote_id: row.get(7)?,
         reveal_id: row.get(8)?,
+        repeat: row.get(9)?,
     })
+}
+
+/// The first time after `now`, at the same time of day by the clock on the
+/// wall.
+fn next_time(send_at: i64, days: i64, now: i64) -> i64 {
+    let minute = clock::local(send_at).minute_of_day();
+    let passed = ((now - send_at) / (days * 86_400)).max(0);
+    (passed..).map(|times| clock::at(send_at, times * days, minute)).find(|time| *time > now).unwrap_or(i64::MAX)
 }
 
 impl Store {
     pub fn schedule(&mut self, chat_id: i64, text: &str, send_at: i64) -> Result<i64> {
+        self.schedule_again(chat_id, text, send_at, 0)
+    }
+
+    /// One that goes every so many days. WhatsApp holds a message only once,
+    /// so those are sent from here.
+    pub fn schedule_again(&mut self, chat_id: i64, text: &str, send_at: i64, repeat: i64) -> Result<i64> {
+        let plan = if repeat > 0 { Plan::Here } else { Plan::New };
         self.connection.query_row(
-            "INSERT INTO scheduled (chat_id, text, send_at, state) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-            params![chat_id, text, send_at, Plan::New as i64],
+            "INSERT INTO scheduled (chat_id, text, send_at, state, repeat) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+            params![chat_id, text, send_at, plan as i64, repeat],
             |row| row.get(0),
         )
     }
@@ -115,7 +134,12 @@ impl Store {
 
     /// Marks those that RustyWhats should have sent while it was closed.
     /// Returns whether there were any.
+    /// A repeated one is not asked about: it goes on at its next time.
     pub fn find_missed(&mut self, now: i64) -> Result<bool> {
+        let late = self.scheduled()?.into_iter().filter(|one| one.repeat > 0 && one.send_at < now - GRACE);
+        for one in late.collect::<Vec<_>>() {
+            self.set_send_time(one.id, next_time(one.send_at, one.repeat, now))?;
+        }
         let missed = self.connection.execute(
             "UPDATE scheduled SET state = ?2 WHERE state IN (?3, ?4) AND send_at < ?1",
             params![now - GRACE, Plan::Missed as i64, Plan::New as i64, Plan::Here as i64],
@@ -135,12 +159,18 @@ impl Store {
     /// does, so it can be neither lost nor sent twice.
     pub fn release(&mut self, id: i64, remote_id: &str, now: i64) -> Result<bool> {
         let transaction = self.connection.transaction()?;
-        let found: Option<(i64, String)> = transaction
-            .query_row("DELETE FROM scheduled WHERE id = ?1 RETURNING chat_id, text", [id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+        let found: Option<(i64, String, i64, i64)> = transaction
+            .query_row("SELECT chat_id, text, send_at, repeat FROM scheduled WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((chat_id, text)) = found else { return Ok(false) };
+        let Some((chat_id, text, send_at, repeat)) = found else { return Ok(false) };
+        if repeat > 0 {
+            let next = next_time(send_at, repeat, now);
+            transaction.execute("UPDATE scheduled SET send_at = ?2 WHERE id = ?1", params![id, next])?;
+        } else {
+            transaction.execute("DELETE FROM scheduled WHERE id = ?1", [id])?;
+        }
         let message = NewMessage {
             chat_id,
             sender: "me".into(),

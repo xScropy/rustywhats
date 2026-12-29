@@ -136,6 +136,7 @@ impl GalleryPage {
         if self.items.is_empty() {
             let text = match self.shelf {
                 _ if self.more => "Looking…",
+                Shelf::Label(_) => "Right-click a message and choose Labels to find it here",
                 Shelf::Starred => "Right-click a message and choose Star to find it here",
                 _ => "Nothing here yet",
             };
@@ -213,10 +214,10 @@ fn paint_row(
     let accent = canvas.brush(theme.accent)?;
     let mut mark = None;
     let (title, detail) = match message.kind {
-        Kind::Text | Kind::Photo | Kind::Video | Kind::Sticker | Kind::Contact | Kind::Location | Kind::Poll | Kind::Other
-            if shelf == Shelf::Starred =>
+        Kind::Text | Kind::Photo | Kind::Video | Kind::Sticker | Kind::Contact | Kind::Location | Kind::Poll | Kind::Event | Kind::Other
+            if matches!(shelf, Shelf::Starred | Shelf::Label(_)) =>
         {
-            mark = Some(engine.label(icon::STAR_FULL, Style::Icon, 30.0)?);
+            mark = Some(engine.label(if shelf == Shelf::Starred { icon::STAR_FULL } else { icon::LABEL }, Style::Icon, 30.0)?);
             let words = crate::text::mentions::plain(&message.text, &message.mentions).replace('\n', " ");
             (if words.is_empty() { message.kind.label().to_owned() } else { words }, chat.to_owned())
         }

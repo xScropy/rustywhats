@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::sticker::{Picture, shrink};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface, Result};
@@ -9,7 +10,11 @@ use windows::core::{GUID, HSTRING, Interface, Result};
 const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 /// Longest side of a converted video, enough for a phone.
-const LONGEST: u32 = 1280;
+pub const LONGEST: u32 = 1280;
+/// Side of a round video, as WhatsApp makes them.
+const ROUND: u32 = 480;
+/// Media Foundation counts time in these.
+const TICKS: f64 = 1e7;
 
 /// Keeps Media Foundation running while it lives.
 pub struct Session;
@@ -44,6 +49,26 @@ pub struct Details {
     pub frame: Frame,
 }
 
+/// Which part of a video to make anew, and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    /// In seconds.
+    pub from: f64,
+    pub to: f64,
+    pub longest: u32,
+    pub sound: bool,
+}
+
+impl Cut {
+    pub fn whole(details: &Details) -> Self {
+        Self { from: 0.0, to: details.seconds, longest: LONGEST, sound: true }
+    }
+
+    fn is_part(&self, seconds: f64) -> bool {
+        self.from > 0.05 || self.to < seconds - 0.05
+    }
+}
+
 /// Reads a video's length, size and a picture from near its start.
 pub fn inspect(path: &Path) -> Result<Details> {
     unsafe {
@@ -76,7 +101,7 @@ pub fn inspect(path: &Path) -> Result<Details> {
         if seconds > 2.0 {
             let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from((seconds * 1e6) as i64));
         }
-        let frame = rotate(crop(read_frame(&reader)?, (shown >> 32) as u32, shown as u32), turn);
+        let frame = rotate(crop(read_frame(&reader)?.1, (shown >> 32) as u32, shown as u32), turn);
         Ok(Details { seconds, width: frame.width, height: frame.height, has_audio: sound.is_some(), is_ready, frame })
     }
 }
@@ -87,18 +112,25 @@ unsafe fn attributes(count: u32) -> Result<IMFAttributes> {
     attributes.ok_or_else(windows::core::Error::empty)
 }
 
-unsafe fn read_frame(reader: &IMFSourceReader) -> Result<Frame> {
+/// The next picture and its time.
+unsafe fn read_frame(reader: &IMFSourceReader) -> Result<(i64, Frame)> {
     unsafe {
-        let sample = loop {
-            let (mut flags, mut sample) = (0, None);
-            reader.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+        let (time, sample) = loop {
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            reader.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
             if let Some(sample) = sample {
-                break sample;
+                break (time, sample);
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Err(MF_E_END_OF_STREAM.into());
             }
         };
+        Ok((time, picture_of(reader, &sample)?))
+    }
+}
+
+unsafe fn picture_of(reader: &IMFSourceReader, sample: &IMFSample) -> Result<Frame> {
+    unsafe {
         // Read after the first sample: decoders correct the size with it.
         let kind = reader.GetCurrentMediaType(FIRST_VIDEO)?;
         let size = kind.GetUINT64(&MF_MT_FRAME_SIZE)?;
@@ -164,15 +196,23 @@ fn rotate(frame: Frame, degrees: u32) -> Frame {
 }
 
 /// Writes an MP4 that every phone can play. Takes a while for long videos.
-pub fn convert(from: &Path, to: &Path, details: &Details) -> Result<()> {
+pub fn convert(from: &Path, to: &Path, details: &Details, cut: &Cut) -> Result<()> {
     unsafe {
         let resolver = MFCreateSourceResolver()?;
         let (mut kind, mut object) = (MF_OBJECT_INVALID, None);
         let flags = MF_RESOLUTION_MEDIASOURCE.0 as u32;
         resolver.CreateObjectFromURL(&HSTRING::from(from), flags, None, &mut kind, &mut object)?;
         let source: IMFMediaSource = object.ok_or_else(windows::core::Error::empty)?.cast()?;
-        let result = profile(details).and_then(|profile| {
+        let result = profile(details, cut).and_then(|profile| {
             let topology = MFCreateTranscodeTopology(&source, &HSTRING::from(to), &profile)?;
+            if cut.is_part(details.seconds) {
+                let nodes = topology.GetSourceNodeCollection()?;
+                for at in 0..nodes.GetElementCount()? {
+                    let node: IMFTopologyNode = nodes.GetElement(at)?.cast()?;
+                    node.SetUINT64(&MF_TOPONODE_MEDIASTART, (cut.from * TICKS) as u64)?;
+                    node.SetUINT64(&MF_TOPONODE_MEDIASTOP, (cut.to * TICKS) as u64)?;
+                }
+            }
             run(&topology)
         });
         let _ = source.Shutdown();
@@ -183,10 +223,10 @@ pub fn convert(from: &Path, to: &Path, details: &Details) -> Result<()> {
     }
 }
 
-unsafe fn profile(details: &Details) -> Result<IMFTranscodeProfile> {
+unsafe fn profile(details: &Details, cut: &Cut) -> Result<IMFTranscodeProfile> {
     unsafe {
         let profile = MFCreateTranscodeProfile()?;
-        let (width, height) = fitted(details.width, details.height);
+        let (width, height) = fitted(details.width, details.height, cut.longest);
         let video = attributes(5)?;
         video.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
         video.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
@@ -195,7 +235,7 @@ unsafe fn profile(details: &Details) -> Result<IMFTranscodeProfile> {
         // About 2 Mbit/s at 1280x720, less for smaller pictures.
         video.SetUINT32(&MF_MT_AVG_BITRATE, (width * height * 2).clamp(400_000, 2_500_000))?;
         profile.SetVideoAttributes(&video)?;
-        if details.has_audio {
+        if details.has_audio && cut.sound {
             let audio = attributes(6)?;
             audio.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
             audio.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
@@ -213,10 +253,10 @@ unsafe fn profile(details: &Details) -> Result<IMFTranscodeProfile> {
 }
 
 /// H.264 needs even sides.
-fn fitted(width: u32, height: u32) -> (u32, u32) {
+fn fitted(width: u32, height: u32, most: u32) -> (u32, u32) {
     let longest = width.max(height).max(1);
-    let side = |length: u32| match longest > LONGEST {
-        true => ((length as u64 * LONGEST as u64 / longest as u64) as u32).max(2) & !1,
+    let side = |length: u32| match longest > most {
+        true => ((length as u64 * most as u64 / longest as u64) as u32).max(2) & !1,
         false => length.max(2) & !1,
     };
     (side(width), side(height))
@@ -248,6 +288,256 @@ unsafe fn run(topology: &IMFTopology) -> Result<()> {
         }
         let _ = session.Shutdown();
         result
+    }
+}
+
+/// Opens a video to read its pictures one by one.
+struct Pictures {
+    reader: IMFSourceReader,
+    shown: (u32, u32),
+    turn: u32,
+}
+
+impl Pictures {
+    fn open(path: &Path, from: f64) -> Result<Self> {
+        unsafe {
+            let attributes = attributes(1)?;
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &attributes)?;
+            let native = reader.GetNativeMediaType(FIRST_VIDEO, 0)?;
+            let shown = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let turn = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(FIRST_VIDEO, true)?;
+            let wanted = MFCreateMediaType()?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader.SetCurrentMediaType(FIRST_VIDEO, None, &wanted)?;
+            if from > 0.0 {
+                // A moment past the end is refused; reading then goes there.
+                let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from((from * TICKS) as i64));
+            }
+            Ok(Self { reader, shown: ((shown >> 32) as u32, shown as u32), turn })
+        }
+    }
+
+    fn upright(&self, frame: Frame) -> Frame {
+        rotate(crop(frame, self.shown.0, self.shown.1), self.turn)
+    }
+
+    /// The next picture and its time in seconds; nothing at the end.
+    fn next(&self) -> Option<(f64, Frame)> {
+        let (time, frame) = unsafe { read_frame(&self.reader) }.ok()?;
+        Some((time as f64 / TICKS, self.upright(frame)))
+    }
+}
+
+/// The picture shown at this moment, no side longer than `longest`.
+pub fn frame_at(path: &Path, seconds: f64, longest: u32) -> Result<Frame> {
+    let pictures = Pictures::open(path, seconds)?;
+    let mut last = None;
+    // Reading starts at the full picture before that moment.
+    while let Some((time, frame)) = pictures.next() {
+        let is_there = time >= seconds - 0.02;
+        last = Some(frame);
+        if is_there {
+            break;
+        }
+    }
+    let Frame { width, height, data } = last.ok_or_else(windows::core::Error::empty)?;
+    let Picture { width, height, data } = shrink(Picture { width, height, data }, longest);
+    Ok(Frame { width, height, data })
+}
+
+/// Pictures of a part of a video, `rate` for each second.
+pub fn frames(path: &Path, from: f64, to: f64, rate: f64, longest: u32) -> Result<Vec<Picture>> {
+    let pictures = Pictures::open(path, from)?;
+    let mut found = Vec::new();
+    while let Some((time, Frame { width, height, data })) = pictures.next() {
+        if time >= to {
+            break;
+        }
+        // One film picture may stand for several, or none.
+        while found.len() as f64 / rate + from <= time + 0.001 && found.len() < ((to - from) * rate).ceil() as usize {
+            if time < from - 0.02 {
+                break;
+            }
+            found.push(shrink(Picture { width, height, data: data.clone() }, longest));
+        }
+    }
+    if found.is_empty() { Err(windows::core::Error::empty()) } else { Ok(found) }
+}
+
+/// Makes a round video: the middle square, as small as WhatsApp's own.
+pub fn round(from: &Path, to: &Path, details: &Details, cut: &Cut) -> Result<()> {
+    let made = unsafe { make_round(from, to, details, cut) };
+    if made.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    made
+}
+
+unsafe fn make_round(from: &Path, to: &Path, details: &Details, cut: &Cut) -> Result<()> {
+    let side = ROUND.min(details.width.min(details.height)).max(64) & !1;
+    let sound = if details.has_audio && cut.sound { Some(Sound::open(from, cut.from)?) } else { None };
+    let writer = Writer::new(to, side, side, sound.as_ref().map(|sound| &sound.kind))?;
+    let pictures = Pictures::open(from, cut.from)?;
+    let mut heard = sound.as_ref().and_then(Sound::next);
+    let mut last = -1.0;
+    while let Some((time, frame)) = pictures.next() {
+        if time >= cut.to {
+            break;
+        }
+        // Thirty a second are enough, and nothing from before the cut.
+        if time < cut.from - 0.02 || time - last < 0.03 {
+            continue;
+        }
+        last = time;
+        // Sound and pictures must reach the file side by side.
+        while let Some((at, sample)) = heard.take_if(|(at, _)| *at <= time) {
+            if at >= cut.from {
+                writer.sound(&sample, at - cut.from)?;
+            }
+            heard = sound.as_ref().and_then(Sound::next);
+        }
+        writer.picture(&square(frame, side), (time - cut.from).max(0.0), 1.0 / 30.0)?;
+    }
+    while let Some((at, sample)) = heard.take_if(|(at, _)| *at < cut.to) {
+        writer.sound(&sample, (at - cut.from).max(0.0))?;
+        heard = sound.as_ref().and_then(Sound::next);
+    }
+    if last < 0.0 { Err(windows::core::Error::empty()) } else { writer.finish() }
+}
+
+/// The middle square of a picture, `side` wide.
+fn square(frame: Frame, side: u32) -> Vec<u8> {
+    let least = frame.width.min(frame.height);
+    let (left, top) = ((frame.width - least) / 2, (frame.height - least) / 2);
+    let row = |y: u32| {
+        let at = ((y + top) * frame.width + left) as usize * 4;
+        &frame.data[at..at + least as usize * 4]
+    };
+    let data = (0..least).flat_map(row).copied().collect();
+    let small = shrink(Picture { width: least, height: least, data }, side);
+    small.data
+}
+
+/// The sound of a video, unpacked.
+struct Sound {
+    reader: IMFSourceReader,
+    kind: IMFMediaType,
+}
+
+impl Sound {
+    fn open(path: &Path, from: f64) -> Result<Self> {
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(FIRST_AUDIO, true)?;
+            let wanted = MFCreateMediaType()?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            wanted.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            reader.SetCurrentMediaType(FIRST_AUDIO, None, &wanted)?;
+            if from > 0.0 {
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from((from * TICKS) as i64))?;
+            }
+            let kind = reader.GetCurrentMediaType(FIRST_AUDIO)?;
+            Ok(Self { reader, kind })
+        }
+    }
+
+    fn next(&self) -> Option<(f64, IMFSample)> {
+        loop {
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            unsafe { self.reader.ReadSample(FIRST_AUDIO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)) }.ok()?;
+            if let Some(sample) = sample {
+                return Some((time as f64 / TICKS, sample));
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return None;
+            }
+        }
+    }
+}
+
+/// Writes an MP4 from single pictures, and sound if there is any.
+pub struct Writer {
+    writer: IMFSinkWriter,
+    pictures: u32,
+    sound: Option<u32>,
+}
+
+impl Writer {
+    /// Both sides must be even.
+    pub fn new(path: &Path, width: u32, height: u32, sound: Option<&IMFMediaType>) -> Result<Self> {
+        unsafe {
+            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, None)?;
+            let kind = |subtype: &GUID| -> Result<IMFMediaType> {
+                let kind = MFCreateMediaType()?;
+                kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                kind.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+                kind.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                kind.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
+                kind.SetUINT64(&MF_MT_FRAME_RATE, 30 << 32 | 1)?;
+                kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
+                Ok(kind)
+            };
+            let output = kind(&MFVideoFormat_H264)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, (width * height * 3).clamp(300_000, 2_500_000))?;
+            let pictures = writer.AddStream(&output)?;
+            let input = kind(&MFVideoFormat_RGB32)?;
+            // Rows come from top to bottom, which is not what Windows expects.
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
+            writer.SetInputMediaType(pictures, &input, None)?;
+            let sound = match sound {
+                Some(input) => {
+                    let output = MFCreateMediaType()?;
+                    output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                    output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    for name in [&MF_MT_AUDIO_SAMPLES_PER_SECOND, &MF_MT_AUDIO_NUM_CHANNELS] {
+                        output.SetUINT32(name, input.GetUINT32(name)?)?;
+                    }
+                    output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 12_000)?;
+                    let sound = writer.AddStream(&output)?;
+                    writer.SetInputMediaType(sound, input, None)?;
+                    Some(sound)
+                }
+                None => None,
+            };
+            writer.BeginWriting()?;
+            Ok(Self { writer, pictures, sound })
+        }
+    }
+
+    /// `data` is BGRA rows from top to bottom; times are in seconds.
+    pub fn picture(&self, data: &[u8], at: f64, lasts: f64) -> Result<()> {
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
+            let mut place = std::ptr::null_mut();
+            buffer.Lock(&mut place, None, None)?;
+            place.copy_from_nonoverlapping(data.as_ptr(), data.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(data.len() as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime((at * TICKS) as i64)?;
+            sample.SetSampleDuration((lasts * TICKS) as i64)?;
+            self.writer.WriteSample(self.pictures, &sample)
+        }
+    }
+
+    pub fn sound(&self, sample: &IMFSample, at: f64) -> Result<()> {
+        let Some(sound) = self.sound else { return Ok(()) };
+        unsafe {
+            sample.SetSampleTime((at * TICKS) as i64)?;
+            self.writer.WriteSample(sound, sample)
+        }
+    }
+
+    pub fn finish(self) -> Result<()> {
+        unsafe { self.writer.Finalize() }
     }
 }
 
@@ -319,8 +609,8 @@ mod tests {
 
     #[test]
     fn converted_sides_are_even_and_not_larger() {
-        assert_eq!(fitted(1920, 1080), (1280, 720));
-        assert_eq!(fitted(1080, 1920), (720, 1280));
-        assert_eq!(fitted(641, 359), (640, 358));
+        assert_eq!(fitted(1920, 1080, LONGEST), (1280, 720));
+        assert_eq!(fitted(1080, 1920, LONGEST), (720, 1280));
+        assert_eq!(fitted(641, 359, LONGEST), (640, 358));
     }
 }

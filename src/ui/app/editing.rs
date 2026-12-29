@@ -12,23 +12,20 @@ use super::{App, Event, main_area};
 use crate::link::Update;
 
 impl App {
-    /// The attached photos, by their place among all that is attached.
-    fn photos(&self) -> Vec<usize> {
-        let all = self.attachment.iter().chain(&self.more).enumerate();
-        all.filter(|(_, one)| matches!(one, Attachment::Photo(_))).map(|(index, _)| index).collect()
-    }
-
     /// The "Edit" button: the photo, or a question which of them.
     pub(super) fn press_edit(&mut self) {
-        match self.photos()[..] {
+        match self.changeable()[..] {
             [] => {}
             [index] => self.edit_photo(index),
-            _ => self.modal = Some(super::actions::Modal::WhichPhoto(self.photos())),
+            _ => self.modal = Some(super::actions::Modal::WhichPhoto(self.changeable())),
         }
     }
 
     pub(super) fn edit_photo(&mut self, index: usize) {
         let photo = if index == 0 { self.attachment.as_ref() } else { self.more.get(index - 1) };
+        if matches!(photo, Some(Attachment::Video(_))) {
+            return self.edit_video(index);
+        }
         let Some(Attachment::Photo(photo)) = photo else { return };
         let notifier = self.notifier.clone();
         self.decoder.open(photo.source.clone(), 1100, move |picture| {

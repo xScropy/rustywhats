@@ -31,9 +31,9 @@ pub struct Player {
 }
 
 impl Player {
-    /// Starts playing at once. `ended` runs on another thread, with a message
+    /// Starts playing at once, from a part of its length on. `ended` runs on another thread, with a message
     /// if the sound could not be played.
-    pub fn start(path: &Path, ended: impl FnOnce(Option<String>) + Send + 'static) -> std::io::Result<Self> {
+    pub fn start(path: &Path, from: f32, ended: impl FnOnce(Option<String>) + Send + 'static) -> std::io::Result<Self> {
         let state = Arc::new(State::default());
         let (shared, path) = (state.clone(), path.to_owned());
         let thread = std::thread::Builder::new().name("voice-player".into()).spawn(move || {
@@ -41,6 +41,7 @@ impl Player {
             let result = match sound {
                 Ok(samples) => {
                     shared.length.store(samples.len(), Ordering::Relaxed);
+                    shared.position.store((from.clamp(0.0, 1.0) * samples.len() as f32) as usize, Ordering::Relaxed);
                     unsafe { play(&samples, &shared) }.err().map(|error| error.message())
                 }
                 Err(error) => Some(error.to_string()),

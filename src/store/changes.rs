@@ -59,6 +59,15 @@ impl Store {
         )
     }
 
+    /// The last message of a chat.
+    pub fn newest_target(&self, chat_id: i64) -> Result<Option<Target>> {
+        let newest: Option<i64> = self
+            .connection
+            .query_row("SELECT id FROM messages WHERE chat_id = ?1 ORDER BY time DESC, id DESC LIMIT 1", [chat_id], |row| row.get(0))
+            .optional()?;
+        newest.map(|id| self.target(id)).transpose()
+    }
+
     /// Records a reaction; an empty `emoji` takes it back. `sender` is "me"
     /// for your own. An older reaction never replaces a newer one.
     pub fn react(&mut self, chat: &str, remote_id: &str, sender: &str, emoji: &str, time: i64) -> Result<()> {
@@ -239,6 +248,14 @@ impl Store {
         self.connection
             .query_row("SELECT value FROM settings WHERE name = ?1", [name], |row| row.get(0))
             .optional()
+    }
+
+    /// The pictures behind messages, by chat; 0 stands for all.
+    pub fn backgrounds(&self) -> Result<std::collections::HashMap<i64, String>> {
+        self.connection
+            .prepare("SELECT CAST(substr(name, 12) AS INTEGER), value FROM settings WHERE name LIKE 'background.%'")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
     }
 
     pub fn set_setting(&mut self, name: &str, value: &str) -> Result<()> {

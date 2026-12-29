@@ -21,6 +21,7 @@ use crate::text::{files, pages, parts};
 
 const MARGIN: f32 = 28.0;
 const GAP: f32 = 8.0;
+const DENSE_GAP: f32 = 2.0;
 const DAY: f32 = 38.0;
 const FOOTER: f32 = 18.0;
 const LINE: f32 = 22.0;
@@ -205,8 +206,11 @@ pub struct Conversation {
     pub moving: HashMap<i64, Rc<Pixels>>,
     /// Messages whose file is being downloaded.
     busy: HashSet<i64>,
+    /// How far files are, from 0 to 1, and in words.
+    progress: HashMap<i64, (f32, String)>,
     tones: Tones,
     layout_time: std::time::Duration,
+    dense: bool,
 }
 
 /// Marked words of one message.
@@ -280,7 +284,21 @@ impl Conversation {
     /// Forgets the chat, but not what is the same in every chat.
     pub fn close(&mut self) {
         let (quick, art) = (std::mem::take(&mut self.quick), std::mem::take(&mut self.art));
-        *self = Self { max_text: self.max_text, quick, art, ..Self::default() };
+        *self = Self { max_text: self.max_text, dense: self.dense, quick, art, ..Self::default() };
+    }
+
+    /// After a change of the font or the spacing.
+    pub fn lay_out_again(&mut self) {
+        for item in &mut self.items {
+            (item.height, item.view) = (None, None);
+        }
+    }
+
+    /// Whether messages stand closer together.
+    pub fn set_dense(&mut self, dense: bool) {
+        if std::mem::replace(&mut self.dense, dense) != dense {
+            self.lay_out_again();
+        }
     }
 
     pub fn show(&mut self, messages: Vec<Message>, has_older: bool, has_newer: bool, at: Option<Cursor>) {
@@ -365,6 +383,15 @@ impl Conversation {
 
     pub fn message(&self, message_id: i64) -> Option<&Message> {
         self.items.iter().map(|item| &item.message).find(|message| message.id == message_id)
+    }
+
+    /// The voice message to play after this one: the next from others, if
+    /// nothing else was said between.
+    pub fn next_voice(&self, message_id: i64) -> Option<i64> {
+        let at = self.items.iter().position(|item| item.message.id == message_id)?;
+        let (ended, next) = (&self.items[at].message, &self.items.get(at + 1)?.message);
+        let plays = next.kind == Kind::Voice && !next.deleted && next.media.once == 0;
+        (plays && !ended.outgoing && !next.outgoing).then_some(next.id)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -465,6 +492,13 @@ impl Conversation {
         }
     }
 
+    pub fn set_progress(&mut self, message_id: i64, progress: Option<(f32, String)>) {
+        match progress {
+            Some(progress) => drop(self.progress.insert(message_id, progress)),
+            None => drop(self.progress.remove(&message_id)),
+        }
+    }
+
     /// Messages on screen whose file has not been downloaded.
     pub fn without_file(&self) -> Vec<(i64, Kind, u64)> {
         let shown = self.bubbles.iter().filter(|bubble| !bubble.deleted);
@@ -500,6 +534,14 @@ impl Conversation {
 
     pub fn is_over_strip(&self, x: f32, y: f32) -> bool {
         self.strip.as_ref().is_some_and(|strip| strip.area.contains(x, y))
+    }
+
+    /// The message nearest the middle of the screen.
+    pub fn in_middle(&self, area: Rect) -> Option<Cursor> {
+        let middle = area.y + area.height / 2.0;
+        let away = |bubble: &&Bubble| ((bubble.area.y + bubble.area.height / 2.0 - middle).abs() * 10.0) as i64;
+        let bubble = self.bubbles.iter().min_by_key(away)?;
+        self.message(bubble.message_id).map(Message::cursor)
     }
 
     pub fn oldest(&self) -> Option<Cursor> {
@@ -572,6 +614,8 @@ impl Conversation {
         };
         let kind = match item.message.kind {
             Kind::Text | Kind::Voice | Kind::Photo | Kind::Sticker | Kind::File | Kind::Video => None,
+            Kind::Event => Some(engine.label(&event_time(&item.message.media.extra, today), Style::Small, self.max_text)?),
+            Kind::Poll if item.message.poll.as_ref().is_some_and(|poll| poll.right.is_some()) => Some(engine.label("Quiz", Style::Body, 100.0)?),
             kind => Some(engine.label(kind.label(), Style::Body, self.max_text)?),
         };
         let day = match new_day {
@@ -599,6 +643,10 @@ impl Conversation {
             let at = clock::local(item.message.remind_at);
             let day = if at.same_day(today) { String::new() } else { format!("{} ", at.brief(today)) };
             footer = format!("reminder {day}{}  ·  {footer}", at.time());
+        }
+        if !item.message.labels.is_empty() {
+            let names: Vec<&str> = item.message.labels.iter().map(|label| label.name.as_str()).collect();
+            footer = format!("{}  ·  {footer}", names.join(", "));
         }
         if item.message.starred {
             footer = format!("★  ·  {footer}");
@@ -661,7 +709,7 @@ impl Conversation {
             + if reactions.is_empty() { 0.0 } else { CHIP - 6.0 };
         let footer = engine.label(&footer, Style::Small, 280.0)?;
         let heading = if day.is_some() { DAY } else { 0.0 };
-        item.height = Some(heading + lines + voice + text.height + FOOTER + 14.0 + GAP);
+        item.height = Some(heading + lines + voice + text.height + FOOTER + 14.0 + if self.dense { DENSE_GAP } else { GAP });
         item.view = Some(View { day, sender, kind, quote, photo, file, card, poll, reactions, text, footer });
         self.layout_time += started.elapsed();
         Ok(())
@@ -699,7 +747,7 @@ impl Conversation {
             .collect();
         let hover = self.hover.filter(|_| self.strip_wanted);
         let mut strip = None;
-        let surface = Surface { canvas, engine, images, art: &self.art, theme, area, is_group: self.is_group, moving: &self.moving };
+        let surface = Surface { canvas, engine, images, art: &self.art, theme, area, is_group: self.is_group, moving: &self.moving, progress: &self.progress };
         canvas.clipped(area, || {
             for index in (first..=last).rev() {
                 let item = &self.items[index];
@@ -772,6 +820,7 @@ struct Surface<'a> {
     area: Rect,
     is_group: bool,
     moving: &'a HashMap<i64, Rc<Pixels>>,
+    progress: &'a HashMap<i64, (f32, String)>,
 }
 
 fn paint_item(
@@ -787,7 +836,8 @@ fn paint_item(
     let Some(view) = &item.view else { return Ok(None) };
     let message = &item.message;
     let is_voice = message.kind == Kind::Voice;
-    let (ink, muted) = (canvas.brush(theme.ink)?, canvas.brush(theme.muted)?);
+    let soft = if message.outgoing { theme.mine_muted } else { theme.muted };
+    let (ink, muted) = (canvas.brush(theme.ink)?, canvas.brush(soft)?);
     if let Some(day) = &view.day {
         let pill = Rect { x: area.x + (area.width - day.width) / 2.0 - 12.0, y: y + 6.0, width: day.width + 24.0, height: 25.0 };
         canvas.fill_rounded(pill, 10.0, theme.panel)?;
@@ -795,7 +845,7 @@ fn paint_item(
         y += DAY;
     }
     let name_tone = avatar::name_color(tone, theme);
-    let heads = [(&view.sender, name_tone), (&view.kind, theme.muted)];
+    let heads = [(&view.sender, name_tone), (&view.kind, soft)];
     let heads: Vec<_> = heads.into_iter().filter_map(|(label, tone)| Some((label.as_ref()?, tone))).collect();
     let widest = heads.iter().map(|(label, _)| label.width).fold(view.footer.width, f32::max);
     let quote_width = view.quote.as_ref().map_or(0.0, |(name, text)| name.width.max(text.width) + 20.0);
@@ -805,6 +855,8 @@ fn paint_item(
     let card_width = if view.card.is_some() { CARD_WIDTH } else { 0.0 };
     let width = content.max(widest).max(quote_width).max(photo_width).max(file_width).max(card_width) + 24.0;
     let width = if view.poll.is_some() { width.max(CARD_WIDTH + 24.0) } else { width };
+    // Beside another chat there may be less room than a card would like.
+    let width = width.min(area.width - MARGIN - if is_group && !message.outgoing { MARGIN - 6.0 + FACE_ROOM } else { MARGIN });
     let voice_height = if is_voice { VOICE } else { 0.0 };
     let quote_height = if view.quote.is_some() { QUOTE } else { 0.0 };
     let photo_height = view.photo.map_or(0.0, |(_, height)| height + 6.0);
@@ -840,8 +892,9 @@ fn paint_item(
     if let Some((name, text)) = &view.quote {
         let place = Rect { x: x + 12.0, y: y + 8.0, width: width - 24.0, height: QUOTE - 6.0 };
         canvas.fill_rounded(place, 8.0, if message.outgoing { theme.quote_mine } else { theme.quote_theirs })?;
-        canvas.fill_rounded(Rect { width: 3.0, ..place }, 1.5, theme.accent)?;
-        name.draw(&canvas.target, place.x + 12.0, place.y + 3.0, &canvas.brush(theme.accent)?);
+        let tone = if message.outgoing { theme.quote_name } else { theme.accent };
+        canvas.fill_rounded(Rect { width: 3.0, ..place }, 1.5, tone)?;
+        name.draw(&canvas.target, place.x + 12.0, place.y + 3.0, &canvas.brush(tone)?);
         text.draw(&canvas.target, place.x + 12.0, place.y + 20.0, &muted);
         quote = Some(place);
         y += QUOTE;
@@ -861,7 +914,13 @@ fn paint_item(
         canvas.fill_rounded(tile, 7.0, theme.accent)?;
         ending.draw(&canvas.target, tile.x + (tile.width - ending.width) / 2.0, tile.y + 10.0, &canvas.brush(theme.on_accent)?);
         name.draw(&canvas.target, place.x + 52.0, place.y + 3.0, &ink);
-        detail.draw(&canvas.target, place.x + 52.0, place.y + 25.0, &muted);
+        match surface.progress.get(&message.id) {
+            Some((part, words)) => {
+                engine.label(words, Style::Small, place.width - 60.0)?.draw(&canvas.target, place.x + 52.0, place.y + 23.0, &muted);
+                paint_bar(canvas, theme, Rect { x: place.x + 52.0, y: place.bottom() - 6.0, width: place.width - 60.0, height: 4.0 }, *part)?;
+            }
+            None => detail.draw(&canvas.target, place.x + 52.0, place.y + 25.0, &muted),
+        }
         file = Some(place);
         y += FILE;
     }
@@ -877,7 +936,7 @@ fn paint_item(
         }
         title.draw(&canvas.target, left, place.y + 3.0, &ink);
         detail.draw(&canvas.target, left, place.y + 25.0, &muted);
-        site.draw(&canvas.target, left, place.y + 43.0, &canvas.brush(theme.accent)?);
+        site.draw(&canvas.target, left, place.y + 43.0, &canvas.brush(if message.outgoing { theme.quote_name } else { theme.accent })?);
         card = Some(place);
         y += CARD;
     }
@@ -967,15 +1026,36 @@ fn poll_height(options: usize) -> f32 {
     options as f32 * OPTION + LINE
 }
 
+/// When an event is, on its bubble.
+fn event_time(extra: &str, today: clock::Local) -> String {
+    let Some((start, end, off)) = parts::event(extra) else { return "Event".into() };
+    if off {
+        return "This event was called off".into();
+    }
+    let (from, to) = (clock::local(start), clock::local(end));
+    let mut text = format!("Event  ·  {}, {}", from.day(today), from.time());
+    if end > start {
+        text += &if from.same_day(to) { format!(" to {}", to.time()) } else { format!(" to {}, {}", to.day(today), to.time()) };
+    }
+    text
+}
+
 fn poll_labels(engine: &TextEngine, message: &Message) -> Result<Option<PollLabels>> {
     let Some(poll) = message.poll.as_ref().filter(|_| !message.deleted) else { return Ok(None) };
     let mut options = Vec::with_capacity(poll.options.len());
-    for option in &poll.options {
+    // The right answer shows once there is nothing left to guess.
+    let is_known = message.outgoing || poll.options.iter().any(|option| option.mine);
+    for (at, option) in poll.options.iter().enumerate() {
+        let mark = match poll.right.filter(|_| is_known) {
+            Some(right) if right == at => "  ✅",
+            Some(_) if option.mine => "  ❌",
+            _ => "",
+        };
         let count = engine.label(&option.votes.to_string(), Style::Small, 40.0)?;
-        options.push((engine.label(&option.text, Style::Body, CARD_WIDTH - 90.0)?, count));
+        options.push((engine.label(&format!("{}{mark}", option.text), Style::Body, CARD_WIDTH - 90.0)?, count));
     }
     let voters = if poll.voters == 1 { "1 vote".into() } else { format!("{} votes", poll.voters) };
-    let how = if poll.most == 1 { "Choose one" } else { "Choose any" };
+    let how = if message.kind == Kind::Event { "Will you come?" } else if poll.most == 1 { "Choose one" } else { "Choose any" };
     Ok(Some((options, engine.label(&format!("{how}  ·  {voters}"), Style::Small, 200.0)?)))
 }
 
@@ -1097,6 +1177,15 @@ fn paint_photo(surface: &Surface, message: &Message, place: Rect) -> Result<()> 
         None => canvas.fill_rounded(place, 5.0, theme.selected)?,
     }
     let (x, y) = (place.x + place.width / 2.0, place.y + place.height / 2.0);
+    if let Some((part, words)) = surface.progress.get(&message.id) {
+        // How far it is, in place of the mark that starts it.
+        let words = engine.label(words, Style::Small, place.width - 24.0)?;
+        let width = (words.width + 24.0).max(110.0).min(place.width);
+        let badge = Rect { x: x - width / 2.0, y: y - 20.0, width, height: 40.0 };
+        canvas.fill_rounded(badge, 12.0, 0x0B0F15)?;
+        words.draw(&canvas.target, x - words.width / 2.0, badge.y + 5.0, &canvas.brush(0xFFFFFF)?);
+        return paint_bar(canvas, theme, Rect { x: badge.x + 12.0, y: badge.bottom() - 11.0, width: badge.width - 24.0, height: 5.0 }, *part);
+    }
     if is_video {
         // A video always says so, here or not yet.
         paint_play(canvas, engine, theme, place)?;
@@ -1116,6 +1205,11 @@ fn paint_photo(surface: &Surface, message: &Message, place: Rect) -> Result<()> 
         symbol.draw(&canvas.target, x - symbol.width / 2.0, y - 9.0, &canvas.brush(theme.on_accent)?);
     }
     Ok(())
+}
+
+fn paint_bar(canvas: &Canvas, theme: &Theme, bar: Rect, part: f32) -> Result<()> {
+    canvas.fill_rounded(bar, bar.height / 2.0, theme.line)?;
+    canvas.fill_rounded(Rect { width: (bar.width * part.clamp(0.0, 1.0)).max(bar.height), ..bar }, bar.height / 2.0, theme.accent)
 }
 
 /// The mark every video carries in its middle.
@@ -1212,6 +1306,7 @@ mod tests {
             starred: false,
             remind_at: 0,
             poll: None,
+            labels: Vec::new(),
             reactions: Vec::new(),
         }
     }

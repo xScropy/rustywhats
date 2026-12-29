@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustywhats::audio::RATE;
-use rustywhats::audio::codec::{FRAME, VoiceWriter, decode};
+use rustywhats::audio::codec::{FRAME, VoiceWriter, cut, decode, repaired};
 use rustywhats::audio::recorder::{Health, Recorder, Source};
 use rustywhats::audio::ring::Writer;
 
@@ -80,6 +80,36 @@ fn sound_keeps_its_length_pitch_and_loudness() {
     assert!(ratio < 0.15, "error is {ratio} of the signal");
 }
 
+/// Phones read these parts strictly, unlike the player here.
+#[test]
+fn the_file_follows_the_format_exactly() {
+    let mut writer = VoiceWriter::new(Cursor::new(Vec::new())).unwrap();
+    for start in (0..RATE as usize * 3).step_by(FRAME) {
+        writer.write(&std::array::from_fn(|at| voice(start + at))).unwrap();
+    }
+    let mut packets = ogg::PacketReader::new(Cursor::new(writer.finish().unwrap().file.into_inner()));
+    let head = packets.read_packet().unwrap().unwrap().data;
+    assert_eq!((head.len(), &head[..8]), (19, &b"OpusHead"[..]));
+    let delay = u16::from_le_bytes([head[10], head[11]]) as u64;
+
+    let tags = packets.read_packet().unwrap().unwrap().data;
+    let number = |at: usize| u32::from_le_bytes(tags[at..at + 4].try_into().unwrap()) as usize;
+    let vendor = number(8);
+    assert_eq!((&tags[..8], &tags[12..12 + vendor]), (&b"OpusTags"[..], &b"RustyWhats"[..]));
+    assert_eq!((number(12 + vendor), tags.len()), (0, 16 + vendor), "no comments, and nothing after them");
+
+    let (mut held, mut end) = (0, 0);
+    while let Some(packet) = packets.read_packet().unwrap() {
+        held += FRAME as u64;
+        end = packet.absgp_page();
+        if packet.last_in_page() && !packet.last_in_stream() {
+            assert_eq!(end, held);
+        }
+    }
+    assert_eq!(end, RATE as u64 * 3 + delay);
+    assert!(end <= held);
+}
+
 #[test]
 fn a_recording_has_no_gaps_and_keeps_its_end() {
     let path = path("clean");
@@ -94,6 +124,55 @@ fn a_recording_has_no_gaps_and_keeps_its_end() {
     assert!((1.48..1.56).contains(&recording.seconds), "{}", recording.seconds);
     let spoken = &heard[480..RATE as usize * 148 / 100];
     assert!(weakest_moment(spoken) > 0.6, "{}", weakest_moment(spoken));
+}
+
+#[test]
+fn a_part_can_be_cut_out() {
+    let mut writer = VoiceWriter::new(Cursor::new(Vec::new())).unwrap();
+    // Loud only in the second of four seconds.
+    for start in (0..RATE as usize * 4).step_by(FRAME) {
+        let loud = (RATE as usize..RATE as usize * 2).contains(&start);
+        writer.write(&std::array::from_fn(|at| if loud { voice(start + at) } else { 0 })).unwrap();
+    }
+    let whole = writer.finish().unwrap().file.into_inner();
+    let part = cut(Cursor::new(&whole), Cursor::new(Vec::new()), 0.25, 0.5).unwrap();
+    let heard = decode(Cursor::new(part.file.into_inner())).unwrap();
+    assert_eq!((part.samples, heard.len(), part.waveform.len()), (RATE as u64, RATE as usize, 64));
+    assert!(weakest_moment(&heard[960..RATE as usize - 960]) > 0.6, "only the loud part is left");
+    assert!(cut(Cursor::new(&whole), Cursor::new(Vec::new()), 0.5, 0.5).is_err());
+}
+
+#[test]
+fn a_pause_is_left_out_of_the_recording() {
+    let path = path("paused");
+    let recorder = Recorder::start(&path, Generator { seconds: 9.0 }).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    recorder.toggle_pause();
+    std::thread::sleep(Duration::from_millis(100));
+    let before = recorder.seconds();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(recorder.is_paused() && recorder.seconds() == before && recorder.level() == 0.0);
+    recorder.toggle_pause();
+    std::thread::sleep(Duration::from_millis(500));
+    let recording = recorder.finish().unwrap();
+    let heard = decode(std::fs::File::open(&path).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(recording.seconds > before + 0.3 && recording.seconds < before + 0.68, "{} after {before}", recording.seconds);
+    assert_eq!(heard.len(), (recording.seconds * RATE as f32).round() as usize);
+}
+
+#[test]
+fn a_voice_note_of_the_first_version_is_put_right() {
+    let mut writer = VoiceWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.write(&std::array::from_fn(voice)).unwrap();
+    let right = writer.finish().unwrap().file.into_inner();
+    assert_eq!(repaired(right.clone()), None, "a good one is left alone");
+    let mut wrong = right.clone();
+    let tags = wrong.windows(8).position(|part| part == b"OpusTags").unwrap();
+    wrong[tags + 8] = 6;
+    // The checksum comes out the same as the one the writer had made.
+    assert_eq!(repaired(wrong), Some(right));
+    assert_eq!(repaired(b"OggS".to_vec()), None);
 }
 
 #[test]

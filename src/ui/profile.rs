@@ -19,6 +19,8 @@ pub enum Field {
     About,
     /// The name you save them under.
     Saved,
+    /// A short word shown for a day.
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ impl ProfilePage {
         if self.own {
             add("Name", shown(&person.push_name, "Not set"), Some(Field::Name));
             add("About", shown(&person.about, "Not set"), Some(Field::About));
+            add("Note, shown for 24 hours", "Click to write one, or leave it empty to remove it".into(), Some(Field::Note));
             add("Username", shown(&handle, "None yet. You can choose one in WhatsApp on your phone."), None);
         } else {
             if !person.push_name.is_empty() && person.push_name != self.title {
@@ -155,7 +158,7 @@ impl ProfilePage {
         let face = Self::face(area);
         let large = self.picture.as_ref().and_then(|file| images.get(&Key::Portrait(file.clone())));
         match large {
-            Some(picture) => canvas.picture(face, 26.0, picture)?,
+            Some(picture) => canvas.picture(face, FACE / 2.0, picture)?,
             None => avatar::paint(canvas, engine, images, &self.person.jid, &self.title, face)?,
         }
         let center = |width: f32| face.x + (face.width - width) / 2.0;
@@ -222,7 +225,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(presses(&page(true)), [Press::Edit(Field::Name), Press::Edit(Field::About)]);
+        assert_eq!(presses(&page(true)), [Press::Edit(Field::Name), Press::Edit(Field::About), Press::Edit(Field::Note)]);
         assert_eq!(presses(&page(false)), [Press::Edit(Field::Saved)], "only the name you gave them");
     }
 

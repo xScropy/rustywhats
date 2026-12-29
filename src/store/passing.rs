@@ -12,6 +12,8 @@ pub struct Poll {
     /// How many may be chosen; 0 for any number.
     pub most: u32,
     pub voters: u32,
+    /// The place of the right answer, in a quiz.
+    pub right: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +95,7 @@ impl Store {
     pub(super) fn poll(&self, chat_id: i64, remote_id: &str, extra: &str) -> Result<Option<Poll>> {
         let Some((most, options)) = crate::text::parts::poll(extra) else { return Ok(None) };
         let option = |text| PollOption { text, votes: 0, mine: false };
-        let mut poll = Poll { options: options.into_iter().map(option).collect(), most, voters: 0 };
+        let mut poll = Poll { options: options.into_iter().map(option).collect(), most, voters: 0, right: crate::text::parts::quiz(extra) };
         let mut votes = self
             .connection
             .prepare_cached("SELECT voter, choices FROM poll_votes WHERE chat_id = ?1 AND remote_id = ?2 AND choices <> ''")?;

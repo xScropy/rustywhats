@@ -25,10 +25,10 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 
 | Measured on the built-in demo | |
 | --- | --- |
-| Start to usable window | **0.15 s** |
-| Memory when idle | **25 MB** |
-| Switching to another chat | **24 ms** |
-| Drawing a frame while scrolling | **7.8 ms** |
+| Start to usable window | **0.2 s** |
+| Memory when idle | **27 MB** |
+| Switching to another chat | **62 ms** |
+| Drawing a frame while scrolling | **10 ms** |
 
 <sub>Median of an optimised build on one Windows 11 PC, demo data, not connected. Run <code>rustywhats --demo --measure --data-dir some-folder</code> to get your own numbers. A large real account, connected and with pictures loaded, takes more: about 80 MB on ours.</sub>
 
@@ -41,19 +41,23 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 ### Everyday chat
 - Text, photos, videos, files, voice notes and stickers, sound included
 - Replies, reactions, edits, forwards, mentions and `@all`
-- Polls: make them and vote
+- Polls, quizzes with a right answer, and events to say yes or no to
+- Quick replies: write `/` and pick one
 - Disappearing and view-once messages
 - Several files at once, photos in HD if you like
-- Voice notes at 1.5× and 2×
+- Voice notes at 1.5× and 2×, one after the other; pause, listen and trim before sending
+- See who reacted, and get a notice when someone does
 
 </td>
 <td width="50%" valign="top">
 
 ### Find your way
-- Instant search in all chats, or inside one
+- Instant search in all chats or inside one, by person, type or date
 - A calendar that jumps to any day
 - Unread, group, favourite and archive filters
-- Your own **folders**
+- Your own **folders**, which can fill themselves, and coloured labels
+- Two chats side by side, or a chat in its own window
+- Details, shared media and groups in common beside the chat
 - Starred and pinned messages
 - Everything shared in a chat, sorted by type
 
@@ -64,9 +68,12 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 
 ### The small things
 - Mark **part** of a message, then copy or quote just that
-- Draw on, write on, crop and turn a photo before sending
+- Draw on, write on, crop, turn or **blur part of** a photo before sending
+- Trim or shrink a video, or send it as a GIF, a round video or a moving sticker
+- Share contacts, a place, or a piece of the screen
 - "Remind me" on any message
-- Schedule messages for later
+- Schedule messages for later, once, daily or weekly
+- Wrong English words are underlined, with better ones on a right click
 - Drafts that stay with their chat
 - `Up` edits your last message, `Alt`+arrows change chat
 
@@ -74,12 +81,16 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 <td valign="top">
 
 ### And the rest
-- Statuses: watch, post, reply
-- Group management: members, admins, name, invite link
+- Statuses: watch, post, reply, and see who reacted or answered
+- Groups: make and join them, members, admins, description, picture, rules, requests to join
+- Clear or delete chats, disappearing messages for one chat or all new ones
+- Communities: make one, add groups, comment on announcements
+- Downloads and uploads with speed and time left, saved where you like
 - Several accounts, one open at a time
-- Light and dark looks
+- Light and dark looks in WhatsApp green, blue or orange, in the size you like (`Ctrl` with `+` or `-`)
 - Arabic and other right-to-left text, mixed with English, done properly
-- Voice and video calls, one to one (**experimental**)
+- Your own colour, font, chat background and text size; a compact mode
+- Voice and video calls, alone or in a group, with call links and screen sharing (**experimental**)
 
 </td>
 </tr>
@@ -88,8 +99,10 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 <div align="center">
 <img src="docs/quote-part.png" width="49%" alt="Copy or quote just the words you mean: marked words and the right-click menu">
 <img src="docs/find-a-day.png" width="49%" alt="Search inside a chat, or jump to any day with the calendar">
-<img src="docs/folders.png" width="49%" alt="Folders, filters and drafts that stay with their chat">
+<img src="docs/folders.png" width="49%" alt="Folders, labels and drafts that stay with their chat">
 <img src="docs/groups.png" width="49%" alt="Manage a group: members, admins, name and invite link">
+<img src="docs/quiz-event.png" width="49%" alt="A quiz with its right answer, and an event with who is coming">
+<img src="docs/side-by-side.png" width="49%" alt="Two chats side by side">
 </div>
 
 ## Before you link your phone
@@ -97,14 +110,14 @@ A chat app should not need a whole web browser to show you a line of text. Rusty
 RustyWhats is an **unofficial** client. Please read this first:
 
 - WhatsApp does not support or allow third-party clients, and **an account that uses one can be limited or banned**. It has not happened to us so far, but nobody can promise it will not happen to you. Do not try it with a number you cannot afford to lose.
-- It is young. The parts that need no connection have over 200 automated tests, but not every feature has been tried on many real accounts. Calls above all are experimental.
+- It is young. The parts that need no connection have over 300 automated tests, but not every feature has been tried on many real accounts. Calls above all are experimental.
 - It links as an extra device, like WhatsApp Web does. You can remove it at any time on your phone, under **Linked devices**.
 
 ## Install
 
 ### Download
 
-Get the latest `RustyWhats` zip from [Releases](../../releases), unpack it and run `rustywhats.exe`. There is no installer. The program is not code-signed, so Windows may show a SmartScreen warning the first time.
+Get the latest `RustyWhats-…-setup.exe` from [Releases](../../releases) and run it. It installs for you alone and needs no administrator; Windows lists it under **Installed apps**, where you can remove it again. The program is not code-signed, so Windows may show a SmartScreen warning the first time.
 
 ### Build it yourself
 
@@ -124,6 +137,13 @@ Only want a look around? This opens made-up chats and connects to nothing:
 
 ```powershell
 cargo run --release -- --demo
+```
+
+The setup file is made from a release build:
+
+```powershell
+cargo build --release
+target\release\rustywhats-setup.exe --pack RustyWhats-setup.exe target\release\rustywhats.exe LICENSE
 ```
 
 ## How it stays light

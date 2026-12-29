@@ -62,10 +62,19 @@ impl EmojiArt {
     }
 }
 
+fn side(dpi: f32) -> u32 {
+    (SIDE * dpi / 96.0).ceil() as u32
+}
+
+/// Whether a drawing was made for this screen.
+pub fn fits(data: &[u8], dpi: f32) -> bool {
+    data.len() == (side(dpi) * side(dpi) * 4) as usize
+}
+
 /// Reads the kept drawings, or makes them. `ready` gets them in parts, on
 /// other threads.
 pub fn start(folder: &Path, dpi: f32, wanted: Vec<String>, ready: impl Fn(Drawn) + Send + Sync + 'static) {
-    let side = (SIDE * dpi / 96.0).ceil() as u32;
+    let side = side(dpi);
     let file = folder.join(format!("emoji-{side}.art"));
     std::thread::spawn(move || {
         if let Some(kept) = read(&file, side).filter(|kept| wanted.iter().all(|emoji| kept.iter().any(|(k, _)| k == emoji))) {

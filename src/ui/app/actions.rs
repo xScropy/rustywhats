@@ -10,7 +10,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
     SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -21,12 +21,18 @@ use super::super::conversation::Hit;
 use super::super::images::{FACE, PHOTO, PHOTO_HD, Key, Prepared, ReadyVideo, prepare_video};
 use super::super::player::{self, VideoPlayer};
 use super::super::menu::Look;
+use super::super::rail::Place;
+use super::super::sidebar::Open;
 use super::folders::Naming;
 use super::menus::{self, ChatMenu, Menu};
 use super::{App, Event};
 use crate::store::chats::ChatChange;
+use crate::store::folders::{Folder, Rules};
 use crate::store::groups::Member;
-use crate::link::{GroupChange, Reply, Command, Document, Photo, Sticker, Update, Video};
+use crate::store::search::Type;
+use crate::store::labels::{Label, LabelChange, Labelled, QuickReply};
+use super::super::forward::CallWith;
+use crate::link::{CallInvite, CommunityChange, State, GroupChange, Invite, Reply, Command, Document, Photo, Sticker, Update, Video};
 use crate::store::passing::ONCE;
 use crate::text::{files, mentions, parts};
 use crate::store::changes::DELETED;
@@ -73,6 +79,12 @@ pub(super) enum Modal {
     Menu(Menu),
     /// The menu of the icon beside the clock.
     Tray,
+    Places { own: Option<String>, new_statuses: bool, moving: usize },
+    /// Where downloads are saved.
+    PickSaveFolder,
+    EditFolders(Vec<(i64, String)>),
+    /// Groups shared with someone.
+    Groups(Vec<(i64, String)>),
     Chat(ChatMenu),
     /// For how long to mute a chat, or pin a message.
     Mute(i64),
@@ -83,8 +95,20 @@ pub(super) enum Modal {
     Contacts(Vec<parts::Card>),
     /// The menu of a sticker in the tray.
     StickerMenu { hash: String, favorite: bool },
-    /// What the clip button offers.
-    Attach,
+    /// What the clip button offers, for this chat.
+    Attach { chat_id: i64, has_answers: bool },
+    /// Each label, and whether it is on this.
+    Labels { what: Labelled, labels: Vec<(Label, bool)> },
+    AllLabels(Vec<Label>),
+    OneLabel(Label),
+    Answers { replies: Vec<QuickReply>, delete: bool },
+    ChatLook { chat_id: i64, online: bool },
+    /// Groups of yours that may go into a community.
+    GroupsToAdd { community: String, groups: Vec<(String, String)> },
+    ConfirmRemovePart { community: String, group: String, name: String },
+    /// The menu of the message box.
+    TextBox(Option<(String, i32, i32)>),
+    ConfirmPlace { chat_id: i64, latitude: f64, longitude: f64, metres: f64 },
     ConfirmLeave { chat_id: i64, name: String },
     /// `admin` is whether you may change the member.
     Member { chat_id: i64, member: Member, admin: bool },
@@ -98,6 +122,26 @@ pub(super) enum Modal {
     WhichPhoto(Vec<usize>),
     PickFile,
     PickOwnPicture,
+    Symbols(i64),
+    Reasons(Folder),
+    WantedType,
+    WantedTime,
+    /// People to choose from, by address and name.
+    WantedWriter(Vec<(String, String)>),
+    Fonts(Vec<String>),
+    /// Starts from this colour.
+    OwnColor(u32),
+    /// Behind the messages of a chat; 0 for all.
+    Background(i64),
+    PickBackground(i64),
+    PickGroupPicture(i64),
+    /// How long new messages of a chat stay.
+    Lasts(i64),
+    ConfirmEmpty { chat_id: i64, name: String, whole: bool },
+    ConfirmJoin(Invite),
+    NewCall,
+    ConfirmGroupCall { jid: String, name: String, video: bool },
+    ConfirmJoinCall(CallInvite),
     PickStickerPhoto,
     PickStatusFile,
     ConfirmDeleteStatus { message_id: i64 },
@@ -107,6 +151,9 @@ pub(super) enum Modal {
 }
 
 pub(super) enum Choice {
+    Go(Place),
+    EditFolder(i64),
+    OpenChat(i64),
     Open,
     Quit,
     React(i64),
@@ -129,8 +176,32 @@ pub(super) enum Choice {
     NameFolder(Naming),
     DeleteFolder(i64),
     PickFiles,
+    CutScreen,
+    ShareContacts,
+    FindPlace,
+    SendPlace { chat_id: i64, latitude: f64, longitude: f64 },
+    SendToSeveral,
+    Respell { from: i32, to: i32, text: String },
+    EditText(u32),
     EditPhoto(usize),
     Poll,
+    Event,
+    AskLabels(Labelled),
+    AllLabels,
+    OneLabel(Label),
+    Label(LabelChange),
+    ShowLabel { key: i64, messages: bool },
+    /// Keeps the words of a message as a quick reply.
+    KeepAnswer(i64),
+    Answers,
+    ForgetAnswers,
+    DeleteAnswer(String),
+    /// Puts these words into the message box.
+    Write(String),
+    AskLook(i64),
+    ChatColor(i64, Option<u32>),
+    SharedLook(i64, Option<usize>),
+    Community(CommunityChange),
     Group(i64, GroupChange),
     Reply(i64),
     Copy(i64),
@@ -144,6 +215,31 @@ pub(super) enum Choice {
     AskSaveAs(i64, String),
     SaveAs(i64, PathBuf),
     OwnPicture(PathBuf),
+    SaveFolder(PathBuf),
+    Beside(i64),
+    Window(i64),
+    AskSymbol(i64),
+    FolderIcon(i64, &'static str),
+    AskReasons(i64),
+    FolderRules(i64, Rules, String),
+    WantType(Type),
+    WantTime(i64),
+    WantWriter(Option<String>),
+    Font(String),
+    Color(u32),
+    AskBackground(i64),
+    PickBackground(i64),
+    Background(i64, Option<PathBuf>),
+    GroupPicture(i64, PathBuf),
+    NewGroup,
+    CallSeveral { video: bool },
+    NewCallLink { video: bool },
+    CallGroup { jid: String, video: bool },
+    JoinCall(CallInvite),
+    Join(String),
+    Report(i64),
+    AskLasts(i64),
+    AskEmpty { chat_id: i64, name: String, whole: bool },
     StickerFrom(PathBuf),
     StatusFile(PathBuf),
     DeleteStatus(i64),
@@ -187,11 +283,31 @@ impl Modal {
             Self::StickerMenu { hash, favorite } => menus::sticker(hwnd, look, hash, favorite),
             Self::Mute(chat_id) => menus::mute(hwnd, look, chat_id),
             Self::Pin(message_id) => menus::pin(hwnd, look, message_id),
-            Self::Attach => menus::attach(hwnd, look),
+            Self::Attach { chat_id, has_answers } => menus::attach(hwnd, look, chat_id, has_answers),
+            Self::Labels { what, labels } => menus::labels(hwnd, look, what, labels),
+            Self::AllLabels(labels) => menus::all_labels(hwnd, look, labels),
+            Self::OneLabel(label) => menus::label(hwnd, look, label),
+            Self::Answers { replies, delete } => menus::answers(hwnd, look, replies, delete),
+            Self::ChatLook { chat_id, online } => menus::chat_look(hwnd, look, chat_id, online),
+            Self::GroupsToAdd { community, groups } => menus::groups_to_add(hwnd, look, &community, groups),
+            Self::ConfirmRemovePart { community, group, name } => {
+                let text = "The group and its messages stay. It only no longer belongs to the community.";
+                confirm(hwnd, &format!("Take {name} out of the community?"), text)
+                    .then_some(Choice::Community(CommunityChange::Remove { community, group }))
+            }
+            Self::TextBox(word) => menus::text_box(hwnd, look, word),
+            Self::ConfirmPlace { chat_id, latitude, longitude, metres } => {
+                let text = format!("{latitude:.5}, {longitude:.5}\n\nWindows is sure to about {metres:.0} metres. Everyone in this chat will see it.");
+                confirm(hwnd, "Send where you are?", &text).then_some(Choice::SendPlace { chat_id, latitude, longitude })
+            }
             Self::DeleteChosen { messages, all_mine } => menus::delete(hwnd, look, messages, all_mine),
             Self::Remind(message_id) => menus::remind(hwnd, look, message_id),
             Self::Folders { chat_id, folders } => menus::folders(hwnd, look, chat_id, folders),
             Self::Folder(id) => menus::folder(hwnd, look, id),
+            Self::Places { own, new_statuses, moving } => menus::places(hwnd, look, own, new_statuses, moving),
+            Self::PickSaveFolder => pick_folder(hwnd).ok().map(Choice::SaveFolder),
+            Self::EditFolders(folders) => menus::edit_folders(hwnd, look, folders),
+            Self::Groups(groups) => menus::groups(hwnd, look, groups),
             Self::WhichPhoto(photos) => menus::photos(hwnd, look, &photos),
             Self::Member { chat_id, member, admin } => menus::member(hwnd, look, chat_id, member, admin),
             Self::ConfirmLeave { chat_id, name } => {
@@ -220,6 +336,46 @@ impl Modal {
                 };
                 (answer == IDOK).then_some(Choice::DeleteStatus(message_id))
             }
+            Self::PickGroupPicture(chat_id) => pick_file(hwnd, true).ok().map(|path| Choice::GroupPicture(chat_id, path)),
+            Self::Lasts(chat_id) => menus::lasts(hwnd, look, chat_id),
+            Self::ConfirmEmpty { chat_id, name, whole } => {
+                let title = if whole { format!("Delete the chat {name}?") } else { format!("Clear the chat {name}?") };
+                let text = match whole {
+                    true => "The chat and all its messages go, here and on your phone. This cannot be undone. In a group you stay a member.",
+                    false => "All its messages go, here and on your phone, except those with a star. This cannot be undone.",
+                };
+                let change = if whole { ChatChange::Delete } else { ChatChange::Clear };
+                confirm(hwnd, &title, text).then_some(Choice::Chat(chat_id, change))
+            }
+            Self::ConfirmJoin(Invite { code, name, description, members, asks }) => {
+                let mut text = format!("{members} members");
+                if !description.is_empty() {
+                    text += &format!("\n\n{description}");
+                }
+                if asks {
+                    text += "\n\nAn admin must let you in.";
+                }
+                confirm(hwnd, &format!("Join {name}?"), &text).then_some(Choice::Join(code))
+            }
+            Self::NewCall => menus::new_call(hwnd, look),
+            Self::ConfirmGroupCall { jid, name, video } => {
+                let text = "Everyone in the group will be rung now. A call takes up to 32 people.";
+                confirm(hwnd, &format!("Call {name}?"), text).then_some(Choice::CallGroup { jid, video })
+            }
+            Self::ConfirmJoinCall(invite) => {
+                let opens = if invite.video { "Your microphone and camera turn on." } else { "Your microphone turns on." };
+                let waits = if invite.waits { "\n\nSomeone in the call must let you in." } else { "" };
+                confirm(hwnd, &format!("Join the call of {}?", invite.name), &format!("{opens}{waits}")).then_some(Choice::JoinCall(invite))
+            }
+            Self::Fonts(fonts) => menus::fonts(hwnd, look, fonts),
+            Self::OwnColor(before) => super::looks::ask_color(hwnd, before).map(Choice::Color),
+            Self::Background(chat_id) => menus::background(hwnd, look, chat_id),
+            Self::PickBackground(chat_id) => pick_file(hwnd, true).ok().map(|path| Choice::Background(chat_id, Some(path))),
+            Self::Symbols(id) => menus::symbols(hwnd, look, id),
+            Self::Reasons(folder) => menus::reasons(hwnd, look, &folder),
+            Self::WantedType => menus::wanted_type(hwnd, look),
+            Self::WantedTime => menus::wanted_time(hwnd, look),
+            Self::WantedWriter(people) => menus::wanted_writer(hwnd, look, people),
             Self::PickOwnPicture => pick_file(hwnd, true).ok().map(Choice::OwnPicture),
             Self::SaveAs { message_id, name } => {
                 pick_target(hwnd, &name).ok().map(|path| Choice::SaveAs(message_id, path))
@@ -308,6 +464,9 @@ impl App {
     pub(super) fn choose(&mut self, choice: Choice) -> Result<()> {
         match choice {
             Choice::Open => self.show_window(),
+            Choice::Go(place) => self.go_to_place(place),
+            Choice::EditFolder(id) => self.modal = Some(Modal::Folder(id)),
+            Choice::OpenChat(id) => self.open_row(Open::Chat { chat_id: id, at: None }),
             Choice::Quit => return self.quit(),
             Choice::React(message_id) => self.emoji = Some(EmojiPanel::new(Purpose::React { message_id }, self.often.clone())),
             Choice::Quick(message_id, emoji) => self.react(message_id, &emoji),
@@ -320,6 +479,13 @@ impl App {
             Choice::AskPin(message_id) => self.modal = Some(Modal::Pin(message_id)),
             Choice::Pin(message_id, seconds) => self.act(Command::Pin { message_id, seconds }),
             Choice::PickFiles => self.modal = Some(Modal::PickFile),
+            Choice::CutScreen => self.cut_screen(),
+            Choice::ShareContacts => self.pick_contacts(),
+            Choice::FindPlace => self.find_place(),
+            Choice::SendPlace { chat_id, latitude, longitude } => self.send_place(chat_id, latitude, longitude),
+            Choice::SendToSeveral => return self.send_to_several(),
+            Choice::Respell { from, to, text } => self.composer.replace(from, to, &text),
+            Choice::EditText(message) => self.composer.edit(message),
             Choice::DeleteAll { messages, for_everyone } => {
                 self.stop_choosing();
                 for message_id in messages {
@@ -342,6 +508,25 @@ impl App {
             Choice::DeleteFolder(id) => self.change_folders(move |store| store.delete_folder(id)),
             Choice::EditPhoto(index) => self.edit_photo(index),
             Choice::Poll => return self.open_poll(),
+            Choice::Event => return self.open_event(),
+            Choice::AskLabels(what) => self.ask_labels(what),
+            Choice::AllLabels => self.modal = Some(Modal::AllLabels(self.labels.clone())),
+            Choice::OneLabel(label) => self.modal = Some(Modal::OneLabel(label)),
+            Choice::Label(change) => self.change_label(change),
+            Choice::ShowLabel { key, messages } => self.show_label(key, messages),
+            Choice::KeepAnswer(message_id) => {
+                if let Some(message) = self.conversation.message(message_id) {
+                    return self.name_folder(Naming::Shortcut(mentions::plain(&message.text, &message.mentions)));
+                }
+            }
+            Choice::Answers => self.modal = Some(Modal::Answers { replies: self.replies.clone(), delete: false }),
+            Choice::ForgetAnswers => self.modal = Some(Modal::Answers { replies: self.replies.clone(), delete: true }),
+            Choice::DeleteAnswer(id) => self.change_answers(move |store| store.delete_quick_reply(&id)),
+            Choice::Write(text) => self.composer.insert(&text),
+            Choice::AskLook(chat_id) => self.modal = Some(Modal::ChatLook { chat_id, online: self.state == Some(State::Online) }),
+            Choice::ChatColor(chat_id, color) => self.choose_look(chat_id, color),
+            Choice::SharedLook(chat_id, look) => self.tell(Command::Look { chat_id, look }),
+            Choice::Community(change) => self.change_community(change),
             Choice::Group(chat_id, change) => self.change_group(chat_id, change),
             Choice::AskMute(chat_id) => self.modal = Some(Modal::Mute(chat_id)),
             Choice::Reply(message_id) => self.start_reply(message_id),
@@ -430,6 +615,37 @@ impl App {
                 self.when_here(message_id, Next::Save(target));
                 return Ok(());
             }
+            Choice::GroupPicture(chat_id, path) => self.group_picture_picked(chat_id, path),
+            Choice::NewGroup => self.new_group(),
+            Choice::CallSeveral { video } => self.choose_for_call(CallWith::New { video }),
+            Choice::NewCallLink { video } => {
+                self.notice = Some("Making the link…".into());
+                self.tell(Command::NewCallLink { video });
+            }
+            Choice::CallGroup { jid, video } => self.tell(Command::Call { jid, video }),
+            Choice::JoinCall(invite) => self.tell(Command::JoinCall(invite)),
+            Choice::Join(code) => {
+                self.notice = Some("Joining…".into());
+                self.tell(Command::Join { code });
+            }
+            Choice::Report(message_id) => self.tell(Command::Report { message_id }),
+            Choice::AskLasts(chat_id) => self.modal = Some(Modal::Lasts(chat_id)),
+            Choice::AskEmpty { chat_id, name, whole } => self.modal = Some(Modal::ConfirmEmpty { chat_id, name, whole }),
+            Choice::Font(font) => return self.choose_font(font),
+            Choice::Color(color) => self.choose_own_color(color),
+            Choice::AskBackground(chat_id) => self.modal = Some(Modal::Background(chat_id)),
+            Choice::PickBackground(chat_id) => self.modal = Some(Modal::PickBackground(chat_id)),
+            Choice::Background(chat_id, file) => self.choose_background(chat_id, file),
+            Choice::AskSymbol(id) => self.modal = Some(Modal::Symbols(id)),
+            Choice::FolderIcon(id, symbol) => self.change_folders(move |store| store.set_folder_icon(id, symbol)),
+            Choice::AskReasons(id) => self.modal = self.folders.iter().find(|folder| folder.id == id).cloned().map(Modal::Reasons),
+            Choice::FolderRules(id, rules, word) => self.change_folders(move |store| store.set_folder_rules(id, rules, &word)),
+            Choice::WantType(kind) => return self.want_type(kind),
+            Choice::WantTime(days) => return self.want_time(days),
+            Choice::WantWriter(jid) => return self.want_writer(jid),
+            Choice::Beside(chat_id) => return self.open_beside(chat_id),
+            Choice::Window(chat_id) => return self.open_window(chat_id),
+            Choice::SaveFolder(folder) => self.choose_save_folder(Some(folder)),
             Choice::OwnPicture(path) => {
                 self.prepare_file(path, true);
                 return Ok(());
@@ -614,7 +830,9 @@ impl App {
 
     /// Attaches a photo as a photo, and anything else as a file.
     pub(super) fn attach_file(&mut self, path: PathBuf) {
-        if files::is_photo(&path.to_string_lossy()) {
+        if files::extension(&path.to_string_lossy()) == "gif" && self.statuses_page.is_none() {
+            self.attach_gif(path);
+        } else if files::is_photo(&path.to_string_lossy()) {
             self.prepare_file(path, false);
         } else if files::is_video(&path.to_string_lossy()) {
             self.notice = Some("Getting the video ready…".into());
@@ -633,7 +851,7 @@ impl App {
     }
 
     /// Reads a photo to send, or cropped square as your profile picture.
-    fn prepare_file(&mut self, path: PathBuf, own: bool) {
+    pub(super) fn prepare_file(&mut self, path: PathBuf, own: bool) {
         let (notifier, decoder) = (self.notifier.clone(), self.decoder.clone());
         std::thread::spawn(move || {
             let small = std::fs::metadata(&path).is_ok_and(|file| file.len() <= LARGEST_PHOTO);
@@ -722,7 +940,7 @@ impl App {
         if text.is_empty() && self.attachment.is_none() {
             return Ok(());
         }
-        if self.changing > 0 && self.has_photo() {
+        if self.changing > 0 && !self.changeable().is_empty() {
             // Goes by itself once the photo is ready.
             self.send_changed = true;
             return Ok(());
@@ -741,6 +959,10 @@ impl App {
             self.send_attachment(chat_id, attachment, text, reply_to);
             // The words went with the first one.
             for attachment in std::mem::take(&mut self.more) {
+                if let Attachment::Sticker { path, .. } = attachment {
+                    self.send_sticker(Sticker::New { path });
+                    continue;
+                }
                 self.send_attachment(chat_id, attachment, String::new(), None);
             }
             self.hd = false;
@@ -819,9 +1041,9 @@ impl App {
     }
 
     fn send_video(&self, chat_id: i64, ready: ReadyVideo, caption: String, reply_to: Option<Reply>) {
-        let ReadyVideo { path, preview, seconds, width, height, size } = ready;
+        let ReadyVideo { look, path, preview, seconds, width, height, size, .. } = ready;
         if self.backend.is_some() {
-            let video = Video { path, caption, preview, seconds, width, height, size };
+            let video = Video { look, path, caption, preview, seconds, width, height, size };
             return self.tell(Command::Video { chat_id, video, reply_to });
         }
         let message = NewMessage {
@@ -896,6 +1118,10 @@ impl App {
             player::Press::Close => self.close_video(),
             player::Press::Toggle => video.toggle()?,
             player::Press::Seek(to) => video.seek(to)?,
+            player::Press::Float => {
+                self.float_video();
+                return Ok(());
+            }
         }
         self.animate_video();
         self.redraw();
@@ -978,6 +1204,9 @@ impl App {
     }
 
     pub(super) fn press_file(&mut self, message_id: i64) {
+        if self.is_coming(message_id) {
+            return;
+        }
         let Some(message) = self.conversation.message(message_id) else { return };
         if message.media.once > 0 {
             if message.media.once == ONCE && !message.outgoing {
@@ -1048,6 +1277,9 @@ impl App {
     }
 
     pub(super) fn press_photo(&mut self, message_id: i64) {
+        if self.is_coming(message_id) {
+            return;
+        }
         self.photo_pressed = Some(message_id);
         if let Some(sticker) = self.conversation.message(message_id).filter(|message| message.kind == Kind::Sticker) {
             if sticker.media.seconds > 0 {
@@ -1061,9 +1293,7 @@ impl App {
         let file = self.conversation.message(message_id).and_then(|message| message.file.clone());
         match file.filter(|file| std::path::Path::new(file).exists()) {
             Some(file) => {
-                self.viewer = Some(file);
-                self.place_boxes();
-                self.redraw();
+                self.look_at(file, message_id);
             }
             None => self.tell(Command::Fetch { message_id, asked: true }),
         }
@@ -1123,7 +1353,33 @@ fn attached_as_file(path: PathBuf) -> Event {
 
 /// Shows a file in the program the user chose for its kind. Programs are
 /// refused here too, whatever the caller checked.
-fn open_file(path: PathBuf) {
+fn pick_folder(owner: HWND) -> Result<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.Show(Some(owner))?;
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(path?.into())
+    }
+}
+
+pub(super) fn open_folder(folder: &std::path::Path) {
+    explore(format!("\"{}\"", folder.display()));
+}
+
+pub(super) fn show_in_folder(file: &std::path::Path) {
+    explore(format!("/select,\"{}\"", file.display()));
+}
+
+fn explore(what: String) {
+    std::thread::spawn(move || unsafe {
+        ShellExecuteW(None, w!("open"), w!("explorer.exe"), &windows::core::HSTRING::from(what), None, SW_SHOWNORMAL);
+    });
+}
+
+pub(super) fn open_file(path: PathBuf) {
     if files::is_program(&path.to_string_lossy()) {
         return;
     }
@@ -1134,6 +1390,12 @@ fn open_file(path: PathBuf) {
 }
 
 /// Opens a web or mail address in the user's own program, and nothing else.
+/// A question where the safe answer is chosen beforehand.
+fn confirm(hwnd: HWND, title: &str, text: &str) -> bool {
+    let (title, text) = (windows::core::HSTRING::from(title), windows::core::HSTRING::from(text));
+    unsafe { MessageBoxW(Some(hwnd), &text, &title, MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK }
+}
+
 pub(super) fn open_address(address: &str) {
     let lower = address.to_ascii_lowercase();
     if !["https://", "http://", "mailto:"].iter().any(|start| lower.starts_with(start)) {
@@ -1246,6 +1508,7 @@ mod tests {
             starred: false,
             remind_at: 0,
             poll: None,
+            labels: Vec::new(),
             reactions: Vec::new(),
         };
         let editable = |message| Menu::of(&message, 1_000).is_editable();

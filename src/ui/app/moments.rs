@@ -60,10 +60,17 @@ impl App {
             picked: self.audience_picked,
             quick: &self.conversation.quick,
             art: &self.conversation.art,
+            playing: self.playback.as_ref().map(|playback| playback.view()),
         }
     }
 
     fn show_status_mode(&mut self, mode: Mode) {
+        // The sound of a status ends with it.
+        let is_status = |id: i64| self.statuses.iter().flat_map(|author| &author.items).any(|item| item.id == id);
+        if self.playback.as_ref().is_some_and(|playback| is_status(playback.message_id)) {
+            self.playback = None;
+        }
+        self.play_next = self.play_next.filter(|id| !is_status(*id));
         // A full-size picture takes several megabytes.
         self.forget_status_picture();
         if let Some(page) = &mut self.statuses_page {
@@ -161,7 +168,10 @@ impl App {
             Next | Previous => self.turn_status(press == Next),
             Watch => {
                 if let Some((_, item)) = current {
-                    self.watch_status(item.id, item.file);
+                    match item.kind {
+                        Kind::Voice => self.hear_status(item.id, item.file),
+                        _ => self.watch_status(item.id, item.file),
+                    }
                 }
             }
             Viewers => {
@@ -222,6 +232,21 @@ impl App {
                 self.waiting_files.retain(|(waiting, _)| *waiting != message_id);
                 self.waiting_files.push((message_id, Next::Watch));
                 self.notice = None;
+                self.tell(Command::Fetch { message_id, asked: true });
+            }
+        }
+    }
+
+    /// Plays a spoken status, or pauses it.
+    fn hear_status(&mut self, message_id: i64, file: Option<String>) {
+        if let Some(playback) = self.playback.as_ref().filter(|playback| playback.message_id == message_id) {
+            playback.player.toggle();
+            return self.animate();
+        }
+        match file.map(std::path::PathBuf::from).filter(|file| file.exists()) {
+            Some(file) => self.play(message_id, file),
+            None => {
+                self.play_next = Some(message_id);
                 self.tell(Command::Fetch { message_id, asked: true });
             }
         }
@@ -352,6 +377,7 @@ impl App {
                 match self.new_status.take() {
                     None => self.post(Post::Text { text, tint: 0xFF00_0000 | statuses::TINTS[tint] }),
                     Some(Attachment::Video(ready)) => self.post(Post::Video(Video {
+                        look: ready.look,
                         path: ready.path,
                         caption: text,
                         preview: ready.preview,
@@ -466,6 +492,10 @@ impl App {
         let mut choices: Vec<usize> =
             poll.options.iter().enumerate().filter(|(_, option)| option.mine).map(|(at, _)| at).collect();
         if let Some(at) = choices.iter().position(|chosen| *chosen == index) {
+            if self.conversation.message(message_id).is_some_and(|message| message.kind == Kind::Event) {
+                // An answer to an event can be another one, but not none.
+                return;
+            }
             choices.remove(at);
         } else {
             if poll.most == 1 {
@@ -507,14 +537,15 @@ impl App {
         match press {
             later::Press::Close => self.close_later(),
             later::Press::Turn(part, by) => page.turn(part, by),
+            later::Press::Repeat(days) => page.repeat = days,
             later::Press::Schedule => {
-                let (chat_id, send_at) = (page.chat_id, page.time(clock::now()));
+                let (chat_id, send_at, repeat) = (page.chat_id, page.time(clock::now()), page.repeat);
                 if send_at <= clock::now() {
                     return Ok(());
                 }
                 let text = std::mem::take(&mut page.text);
                 self.clear_composer()?;
-                self.change_later(move |store| store.schedule(chat_id, &text, send_at).map(drop));
+                self.change_later(move |store| store.schedule_again(chat_id, &text, send_at, repeat).map(drop));
             }
             later::Press::Remove(id) => {
                 if self.backend.is_some() {

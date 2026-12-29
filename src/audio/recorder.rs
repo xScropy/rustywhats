@@ -63,6 +63,7 @@ pub struct Health {
 pub struct Recorder {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
     samples: Arc<AtomicU64>,
     source: Option<JoinHandle<Result<(), String>>>,
@@ -96,15 +97,16 @@ impl Recorder {
         let writer = VoiceWriter::new(BufWriter::new(file)).map_err(|error| error.to_string())?;
         let (input, output) = ring(RATE as usize * BUFFER_SECONDS);
         let stop = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
+        let (finished, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (level, samples) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(0)));
         let health = Arc::new(Health::default());
 
         let encoder = {
-            let (finished, level, samples) = (finished.clone(), level.clone(), samples.clone());
+            let (finished, paused) = (finished.clone(), paused.clone());
+            let (level, samples) = (level.clone(), samples.clone());
             std::thread::Builder::new()
                 .name("voice-encoder".into())
-                .spawn(move || encode(writer, &output, &finished, &level, &samples))
+                .spawn(move || encode(writer, &output, &finished, &paused, &level, &samples))
                 .map_err(|error| error.to_string())?
         };
         let (started, wait) = channel();
@@ -124,6 +126,7 @@ impl Recorder {
         let recorder = Self {
             path: path.to_owned(),
             stop,
+            paused,
             level,
             samples,
             source: Some(source),
@@ -150,6 +153,16 @@ impl Recorder {
 
     pub fn seconds(&self) -> f32 {
         self.samples.load(Ordering::Relaxed) as f32 / RATE as f32
+    }
+
+    /// Leaves out what is heard until it goes on. The microphone stays open,
+    /// so that nothing is lost when it does.
+    pub fn toggle_pause(&self) {
+        self.paused.fetch_xor(true, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Stops, waits until everything spoken is on disk, and returns it.
@@ -196,6 +209,7 @@ fn encode(
     mut writer: VoiceWriter<BufWriter<File>>,
     ring: &Reader,
     finished: &AtomicBool,
+    paused: &AtomicBool,
     level: &AtomicU32,
     samples: &AtomicU64,
 ) -> std::io::Result<Encoded> {
@@ -206,6 +220,10 @@ fn encode(
         // Read before draining, so sound pushed just before the end is kept.
         let ending = finished.load(Ordering::Acquire);
         while ring.pop(&mut frame) {
+            if paused.load(Ordering::Relaxed) {
+                level.store(0, Ordering::Relaxed);
+                continue;
+            }
             writer.write(&frame)?;
             let peak = frame.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
             level.store(peak.into(), Ordering::Relaxed);
@@ -217,7 +235,7 @@ fn encode(
         std::thread::sleep(Duration::from_millis(10));
     }
     let left = ring.waiting();
-    if left > 0 {
+    if left > 0 && !paused.load(Ordering::Relaxed) {
         frame.fill(0);
         ring.pop(&mut frame[..left]);
         writer.write(&frame)?;

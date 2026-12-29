@@ -2,13 +2,60 @@
 
 use rusqlite::params;
 
-use super::{Cursor, Result, Store};
+use super::{Chat, Cursor, Result, Store};
+use crate::text::direction::normalize_for_search;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folder {
     pub id: i64,
     pub name: String,
     pub chats: Vec<i64>,
+    /// The symbol before its name; empty for the usual one.
+    pub icon: String,
+    pub rules: Rules,
+    /// A word in the names of chats that come in by themselves.
+    pub word: String,
+}
+
+/// A reason for a chat to be in a folder without being put there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Groups,
+    People,
+    Unread,
+    Favorites,
+}
+
+/// Which reasons are on, one bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules(i64);
+
+impl Rules {
+    pub fn has(self, reason: Reason) -> bool {
+        self.0 >> reason as i64 & 1 == 1
+    }
+
+    pub fn turned(self, reason: Reason) -> Self {
+        Self(self.0 ^ 1 << reason as i64)
+    }
+}
+
+impl Folder {
+    pub fn holds(&self, chat: &Chat) -> bool {
+        let fits = |(reason, is_so): (Reason, bool)| is_so && self.rules.has(reason);
+        let reasons = [
+            (Reason::Groups, chat.is_group),
+            (Reason::People, !chat.is_group),
+            (Reason::Unread, chat.unread > 0),
+            (Reason::Favorites, chat.favorite),
+        ];
+        // What was put away stays away, unless it was put here by hand.
+        let by_itself = || {
+            let named = !self.word.is_empty() && normalize_for_search(&chat.name).contains(&normalize_for_search(&self.word));
+            !chat.archived && (named || reasons.into_iter().any(fits))
+        };
+        self.chats.contains(&chat.id) || by_itself()
+    }
 }
 
 /// A message whose time to be shown again has come.
@@ -22,23 +69,43 @@ pub struct Reminder {
 
 impl Store {
     pub fn folders(&self) -> Result<Vec<Folder>> {
-        let mut all = self.connection.prepare_cached("SELECT id, name FROM folders ORDER BY id")?;
+        let mut all = self.connection.prepare_cached("SELECT id, name, icon, rules, word FROM folders ORDER BY place, id")?;
         let mut chats = self.connection.prepare_cached("SELECT chat_id FROM folder_chats WHERE folder_id = ?1")?;
-        let names: Vec<(i64, String)> = all.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_>>()?;
-        let with_chats = |(id, name): (i64, String)| {
-            let chats = chats.query_map([id], |row| row.get(0))?.collect::<Result<_>>()?;
-            Ok(Folder { id, name, chats })
+        let folder = |row: &rusqlite::Row| {
+            Ok(Folder { id: row.get(0)?, name: row.get(1)?, chats: Vec::new(), icon: row.get(2)?, rules: Rules(row.get(3)?), word: row.get(4)? })
         };
-        names.into_iter().map(with_chats).collect()
+        let folders: Vec<Folder> = all.query_map([], folder)?.collect::<Result<_>>()?;
+        let with_chats = |folder: Folder| {
+            let chats = chats.query_map([folder.id], |row| row.get(0))?.collect::<Result<_>>()?;
+            Ok(Folder { chats, ..folder })
+        };
+        folders.into_iter().map(with_chats).collect()
     }
 
     pub fn add_folder(&mut self, name: &str) -> Result<i64> {
-        self.connection.execute("INSERT INTO folders (name) VALUES (?1)", [name])?;
+        self.connection.execute("INSERT INTO folders (name, place) SELECT ?1, coalesce(max(place), 0) + 1 FROM folders", [name])?;
         Ok(self.connection.last_insert_rowid())
     }
 
     pub fn rename_folder(&mut self, id: i64, name: &str) -> Result<()> {
         self.connection.execute("UPDATE folders SET name = ?2 WHERE id = ?1", params![id, name]).map(drop)
+    }
+
+    pub fn set_folder_icon(&mut self, id: i64, icon: &str) -> Result<()> {
+        self.connection.execute("UPDATE folders SET icon = ?2 WHERE id = ?1", params![id, icon]).map(drop)
+    }
+
+    pub fn set_folder_rules(&mut self, id: i64, rules: Rules, word: &str) -> Result<()> {
+        self.connection.execute("UPDATE folders SET rules = ?2, word = ?3 WHERE id = ?1", params![id, rules.0, word]).map(drop)
+    }
+
+    /// Puts the folders in this order.
+    pub fn order_folders(&mut self, ids: &[i64]) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        for (place, id) in ids.iter().enumerate() {
+            transaction.execute("UPDATE folders SET place = ?2 WHERE id = ?1", params![id, place as i64])?;
+        }
+        transaction.commit()
     }
 
     /// The chats in it stay where they are.

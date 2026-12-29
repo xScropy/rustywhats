@@ -13,6 +13,8 @@ pub enum Shelf {
     Links,
     Stickers,
     Starred,
+    /// With this label, in every chat.
+    Label(i64),
 }
 
 impl Store {
@@ -62,13 +64,25 @@ impl Store {
                 .query_map(params![before.time, before.id, limit as i64], Message::from_row)?
                 .collect();
         }
+        if let Shelf::Label(key) = shelf {
+            return self
+                .connection
+                .prepare_cached(&format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM labels b JOIN labelled l ON l.label = b.id AND l.remote_id <> ''
+                     JOIN chats c ON c.jid = l.chat JOIN messages m ON m.chat_id = c.id AND m.remote_id = l.remote_id
+                     WHERE b.key = ?1 AND (m.time, m.id) < (?2, ?3) AND m.deleted = 0
+                     ORDER BY m.time DESC, m.id DESC LIMIT ?4"
+                ))?
+                .query_map(params![key, before.time, before.id, limit as i64], Message::from_row)?
+                .collect();
+        }
         // "kind <> 0" lets the smaller index be used.
         let wanted = match shelf {
             Shelf::Pictures => "m.kind <> 0 AND m.kind IN (1, 2)",
             Shelf::Voice => "m.kind <> 0 AND m.kind IN (3, 4)",
             Shelf::Files => "m.kind <> 0 AND m.kind = 5",
             Shelf::Stickers => "m.kind <> 0 AND m.kind = 6",
-            Shelf::Starred => "m.starred = 1",
+            Shelf::Starred | Shelf::Label(_) => "m.starred = 1",
             // Only a guess, checked properly below.
             Shelf::Links => "m.kind = 0 AND instr(m.text, '.') > 0",
         };

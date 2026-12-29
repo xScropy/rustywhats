@@ -78,6 +78,8 @@ impl MentionList {
                 "" => person.number().filter(|number| *number != name).unwrap_or_default(),
                 username => format!("@{username}"),
             };
+            // An answer kept ready shows its words.
+            let detail = if detail.is_empty() && person.jid.starts_with("answer:") { person.about.clone() } else { detail };
             let top = if detail.is_empty() { 12.0 } else { 3.0 };
             engine.label(&name, Style::Body, area.width - 70.0)?.draw(&canvas.target, area.x + 56.0, y + top, &ink);
             engine.label(&detail, Style::Small, area.width - 70.0)?.draw(&canvas.target, area.x + 56.0, y + 25.0, &muted);

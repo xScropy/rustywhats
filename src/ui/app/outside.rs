@@ -2,23 +2,70 @@
 //! from one account to another.
 
 use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
 
+use super::super::filters::Filter;
 use super::super::images::Key;
-use super::super::rail::Place;
+use super::super::rail::{self, Place};
 use super::super::settings::{self, Settings, SettingsPage, Switch};
+use super::super::text::FONTS;
 use super::super::theme::Theme;
+use super::super::toast::Answer;
+use super::super::voice::Recorded;
 use super::actions::Modal;
 use super::{ALERT_TIMER, App, Event};
-use crate::link::Command;
+use crate::link::{AccountChange, Command};
 use crate::store::news::News;
 
 /// Messages arriving this close together make one notice.
 const GATHER: u32 = 700;
+const NOTICE_CLICK: u32 = WM_USER + 5;
 
 impl App {
-    pub(super) fn press_rail(&mut self, place: Place) {
+    pub(super) fn shown_rail(&self) -> rail::Shown<'_> {
+        rail::Shown {
+            chats: &self.chats,
+            folders: &self.folders,
+            chosen: (self.place() == Place::Chats).then_some(self.filter),
+            news: self.has_new_statuses() || self.transfers.running() > 0,
+            scroll: self.rail_scroll,
+        }
+    }
+
+    pub(super) fn has_new_statuses(&self) -> bool {
+        self.statuses.iter().any(|author| author.has_new() && !author.muted)
+    }
+
+    pub(super) fn press_rail(&mut self, press: rail::Press, y: f32) -> Result<()> {
+        match press {
+            rail::Press::Menu => {
+                let own = self.own.as_ref().map(|person| person.name());
+                self.modal = Some(Modal::Places { own, new_statuses: self.has_new_statuses(), moving: self.transfers.running() });
+            }
+            rail::Press::Edit => {
+                let folders = self.folders.iter().map(|one| (one.id, one.name.clone())).collect();
+                self.modal = Some(Modal::EditFolders(folders));
+            }
+            rail::Press::Filter(filter) => {
+                if let Filter::Folder(id) = filter {
+                    // It may be moved from here on.
+                    self.held_folder = Some((id, y));
+                    unsafe { SetCapture(self.hwnd) };
+                }
+                self.go_to_place(Place::Chats);
+                self.filter = filter;
+                self.search.clear()?;
+                self.query.clear();
+                self.show_chats(false);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn go_to_place(&mut self, place: Place) {
         self.close_pages();
         match place {
             Place::Chats => {}
@@ -29,6 +76,8 @@ impl App {
             }
             Place::Calls => self.open_calls(),
             Place::Starred => self.open_starred(),
+            Place::Transfers => self.open_transfers(),
+            Place::Communities => self.open_communities(),
             Place::Settings => self.settings_page = Some(SettingsPage::default()),
             Place::Me => return self.show_own_profile(),
         }
@@ -47,6 +96,10 @@ impl App {
             Place::Statuses
         } else if self.settings_page.is_some() {
             Place::Settings
+        } else if self.community.is_some() {
+            Place::Communities
+        } else if self.transfers_page.is_some() {
+            Place::Transfers
         } else if self.profile.as_ref().is_some_and(|page| page.own) {
             Place::Me
         } else {
@@ -58,14 +111,21 @@ impl App {
         self.find = None;
         self.naming = None;
         self.group = None;
+        self.about = None;
         self.editor = None;
+        self.video_editor = None;
         self.poll = None;
+        if self.event.take().is_some() {
+            self.field.set_cue("", self.theme.muted);
+        }
+        self.community = None;
         self.viewer = None;
         self.profile = None;
         self.forward = None;
         self.info = None;
         self.gallery = None;
         self.settings_page = None;
+        self.transfers_page = None;
         self.statuses_page = None;
         self.new_status = None;
         self.later = None;
@@ -77,12 +137,35 @@ impl App {
     }
 
     pub(super) fn settings_loaded(&mut self, settings: Settings) {
-        self.settings = settings;
+        let before = std::mem::replace(&mut self.settings, settings);
         self.choose_theme();
+        if self.settings.size != before.size {
+            self.use_size();
+        }
+        self.use_compact();
+        if (self.settings.font.as_str(), self.settings.words) != (before.font.as_str(), before.words)
+            && let Err(error) = self.use_font()
+        {
+            self.notice = Some(error.message());
+        }
+        self.check_words();
+        self.place_boxes();
+        self.load_details();
+    }
+
+    fn use_compact(&mut self) {
+        let dense = self.settings.is_on(Switch::Compact);
+        self.sidebar.dense = dense;
+        self.conversation.set_dense(dense);
+    }
+
+    pub(super) fn load_settings(&self) {
+        let notifier = self.notifier.clone();
+        self.worker.run(move |store| notifier.finish(Settings::load(store).map(Event::Settings)));
     }
 
     pub(super) fn choose_theme(&mut self) {
-        let theme = Theme::choose(self.settings.look);
+        let theme = Theme::choose(self.settings.look, self.settings.colors);
         if theme != self.theme {
             self.theme = theme;
             self.apply_theme();
@@ -107,11 +190,49 @@ impl App {
                 self.settings_page = None;
                 self.place_boxes();
             }
-            settings::Press::Flip(switch) => change = Some(self.settings.flip(switch)),
+            settings::Press::Flip(switch) => {
+                let kept = self.settings.flip(switch);
+                let on = self.settings.is_on(switch);
+                match switch {
+                    // These hold on the phone as well, and are kept once it agrees.
+                    Switch::Previews if self.backend.is_some() => self.tell(Command::Account(AccountChange::Previews(on))),
+                    Switch::KeepArchived if self.backend.is_some() => self.tell(Command::Account(AccountChange::KeepArchived(on))),
+                    _ => change = Some(kept),
+                }
+                if switch == Switch::Compact {
+                    self.use_compact();
+                }
+                if switch == Switch::Spelling {
+                    self.check_words();
+                }
+            }
+            settings::Press::Words(size) => {
+                self.settings.words = size;
+                self.keep_text("words".into(), size.to_string());
+                if let Err(error) = self.use_font() {
+                    self.notice = Some(error.message());
+                }
+            }
+            settings::Press::Font => {
+                let fonts = FONTS.into_iter().filter(|font| self.engine.has_font(font)).map(str::to_owned).collect();
+                self.modal = Some(Modal::Fonts(fonts));
+            }
+            settings::Press::SaveFolder => self.go_to_place(Place::Transfers),
+            settings::Press::OwnColor => self.modal = Some(Modal::OwnColor(self.theme.accent)),
+            settings::Press::Background => self.modal = Some(Modal::Background(0)),
+            settings::Press::Lasts(seconds) => {
+                self.settings.lasts = seconds;
+                self.tell(Command::Account(AccountChange::Lasts(seconds)));
+            }
             settings::Press::Look(look) => {
                 change = Some(self.settings.set_look(look));
                 self.choose_theme();
             }
+            settings::Press::Colors(colors) => {
+                change = Some(self.settings.set_colors(colors));
+                self.choose_theme();
+            }
+            settings::Press::Size(size) => return self.choose_size(size),
             settings::Press::AskLogOut => {
                 page.leaving = true;
                 let area = super::main_area(self.areas());
@@ -146,20 +267,47 @@ impl App {
                 }
             }
         }
-        if let Some((key, value)) = change {
-            let notifier = self.notifier.clone();
-            self.worker.run(move |store| {
-                if let Err(error) = store.set_setting(key, value) {
-                    notifier.send(Event::Failed(error.to_string()));
-                }
-            });
+        if let Some(change) = change {
+            self.keep_setting(change);
         }
+        self.redraw();
+    }
+
+    /// Stores what a change of the settings returned.
+    pub(super) fn keep_setting(&self, (key, value): (&'static str, &'static str)) {
+        let notifier = self.notifier.clone();
+        self.worker.run(move |store| {
+            if let Err(error) = store.set_setting(key, value) {
+                notifier.send(Event::Failed(error.to_string()));
+            }
+        });
+    }
+
+    /// One size up or down, or back to the usual one.
+    pub(super) fn step_size(&mut self, step: isize) -> Result<()> {
+        self.choose_size(self.settings.size_after(step));
+        Ok(())
+    }
+
+    fn choose_size(&mut self, size: u32) {
+        if size == self.settings.size {
+            return;
+        }
+        let change = self.settings.set_size(size);
+        self.use_size();
+        self.keep_setting(change);
+    }
+
+    fn use_size(&mut self) {
+        self.change_dpi(unsafe { GetDpiForWindow(self.hwnd) });
+        self.place_boxes();
         self.redraw();
     }
 
     /// Closes the window; the next one opens with the other account. Nothing
     /// of this one stays in memory, so the two can never mix.
     fn change_account(&mut self, accounts: crate::accounts::Accounts) {
+        self.close_panes();
         self.keep_draft();
         let mut place = RECT::default();
         unsafe {
@@ -230,6 +378,7 @@ impl App {
     /// should end instead.
     pub(super) fn hide(&mut self) -> bool {
         self.keep_draft();
+        self.keep_place();
         if self.tray.is_none() || !self.settings.is_on(Switch::Tray) || self.next.is_some() {
             return false;
         }
@@ -238,7 +387,7 @@ impl App {
         if self.call.as_ref().is_some_and(|call| call.pictures.mine) {
             self.tell(Command::Camera(false));
         }
-        if !self.recorded.is_idle() {
+        if !matches!(self.recorded, Recorded::Idle | Recorded::Ready { .. }) {
             // Nobody should be recorded by a window they cannot see.
             self.cancel_recording();
         }
@@ -277,7 +426,6 @@ impl App {
     pub(super) fn tray_event(&mut self, event: u32) {
         const SELECT: u32 = WM_USER;
         const KEY_SELECT: u32 = WM_USER + 1;
-        const NOTICE_CLICK: u32 = WM_USER + 5;
         match event {
             SELECT | KEY_SELECT => self.show_window(),
             NOTICE_CLICK => {
@@ -285,6 +433,12 @@ impl App {
                 if let Some(chat_id) = self.alert_chat.take() {
                     self.close_pages();
                     let at = self.alert_at.take();
+                    // Statuses lie in a chat that is not in the list.
+                    if !self.chats.iter().any(|chat| chat.id == chat_id) {
+                        let _ = self.open_statuses();
+                        self.place_boxes();
+                        return self.redraw();
+                    }
                     if at.is_some() || self.conversation.chat_id != Some(chat_id) {
                         self.open_chat(chat_id, at);
                     }
@@ -304,8 +458,12 @@ impl App {
     }
 
     /// New messages; the user is told unless they are looking.
-    pub(super) fn news_arrived(&mut self, news: Vec<News>) {
-        if self.active || self.tray.is_none() || !self.settings.is_on(Switch::Alerts) {
+    pub(super) fn news_arrived(&mut self, mut news: Vec<News>) {
+        if !self.settings.is_on(Switch::Reactions) {
+            news.retain(|item| !item.reaction);
+        }
+        news.retain(|item| !self.is_watched(item.chat_id));
+        if news.is_empty() || self.active || self.tray.is_none() || !self.settings.is_on(Switch::Alerts) {
             return;
         }
         if self.news.is_empty() {
@@ -319,6 +477,14 @@ impl App {
         let Some(last) = news.last().filter(|_| !self.active) else { return };
         let (title, text) = notice(&news, self.settings.is_on(Switch::AlertText));
         let one_chat = news.iter().all(|item| item.chat_id == last.chat_id);
+        // One that shows what was written can be answered there.
+        let can_reply = one_chat && self.settings.is_on(Switch::AlertText) && self.chats.iter().any(|chat| chat.id == last.chat_id);
+        let (chat_id, notifier) = (one_chat.then_some(last.chat_id), self.notifier.clone());
+        if let Some(toasts) = &mut self.toasts
+            && toasts.show(&title, &text, can_reply, move |answer| notifier.send(Event::Answered { chat_id, answer })).is_ok()
+        {
+            return;
+        }
         self.alert_chat = one_chat.then_some(last.chat_id);
         self.alert_at = None;
         let face = self.images.get(&Key::Profile(last.jid.clone())).filter(|_| one_chat);
@@ -327,8 +493,25 @@ impl App {
         }
     }
 
+    /// Something was done with a notice.
+    pub(super) fn notice_answered(&mut self, chat_id: Option<i64>, answer: Answer) {
+        match (chat_id, answer) {
+            (Some(chat_id), Answer::Reply(text)) => {
+                self.take_unread(chat_id);
+                self.send_text(chat_id, text);
+            }
+            (Some(chat_id), Answer::Read) => self.take_unread(chat_id),
+            (chat_id, _) => {
+                self.alert_chat = chat_id;
+                self.alert_at = None;
+                self.tray_event(NOTICE_CLICK);
+            }
+        }
+    }
+
     /// Asked on the way out of the message loop.
     pub(super) fn quit(&mut self) -> Result<()> {
+        self.close_panes();
         self.keep_draft();
         unsafe { DestroyWindow(self.hwnd) }
     }
@@ -340,15 +523,22 @@ fn notice(news: &[News], with_text: bool) -> (String, String) {
     chats.sort_unstable();
     chats.dedup();
     let Some(last) = news.last() else { return Default::default() };
+    let reactions = news.iter().filter(|item| item.reaction).count();
+    let counted = match (news.len(), news.len() - reactions) {
+        (1, 0) => "New reaction".into(),
+        (1, _) => "New message".into(),
+        (count, 0) => format!("{count} new reactions"),
+        (count, messages) if messages == count => format!("{count} new messages"),
+        (count, _) => format!("{count} new messages and reactions"),
+    };
     if chats.len() > 1 {
-        return ("RustyWhats".into(), format!("{} new messages in {} chats", news.len(), chats.len()));
+        return ("RustyWhats".into(), format!("{} in {} chats", counted, chats.len()));
     }
-    let text = match (with_text, news.len(), &last.sender) {
-        (false, 1, _) => "New message".into(),
-        (false, count, _) => format!("{count} new messages"),
+    let text = match (with_text, &last.sender) {
+        (false, _) => counted,
         // On a line of its own, as a name may run the other way.
-        (true, _, Some(sender)) => format!("{sender}\n{}", last.text),
-        (true, _, None) => last.text.clone(),
+        (true, Some(sender)) => format!("{sender}\n{}", last.text),
+        (true, None) => last.text.clone(),
     };
     (last.title.clone(), text)
 }
@@ -358,7 +548,7 @@ mod tests {
     use super::*;
 
     fn news(chat_id: i64, sender: Option<&str>) -> News {
-        News { chat_id, jid: String::new(), title: "فريق".into(), sender: sender.map(Into::into), text: "سر".into() }
+        News { chat_id, jid: String::new(), title: "فريق".into(), sender: sender.map(Into::into), text: "سر".into(), reaction: false }
     }
 
     #[test]
@@ -369,5 +559,8 @@ mod tests {
         assert_eq!(notice(&[news(1, None), news(1, None)], false).1, "2 new messages");
         let many = notice(&[news(1, None), news(2, None), news(1, None)], true);
         assert_eq!(many, ("RustyWhats".into(), "3 new messages in 2 chats".into()));
+        let reaction = || News { reaction: true, ..news(1, None) };
+        assert_eq!(notice(&[reaction()], false).1, "New reaction");
+        assert_eq!(notice(&[reaction(), news(1, None)], false).1, "2 new messages and reactions");
     }
 }

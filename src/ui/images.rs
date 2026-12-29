@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::core::{Interface, Result};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::core::{Interface, PCWSTR, Result, w};
 
 use super::editor::{self, Edits};
+use crate::link::VideoLook;
 use crate::sticker;
 use crate::video::{self, Frame, Session};
 
@@ -43,6 +45,8 @@ pub enum Key {
     Large(String),
     /// The full-size profile picture on a profile page.
     Portrait(String),
+    /// Behind the messages.
+    Back(String),
 }
 
 impl Key {
@@ -56,6 +60,7 @@ impl Key {
             Self::Sticker(_) | Self::StickerFile(_) => (STICKER, false),
             Self::Large(_) => (1600, false),
             Self::Portrait(_) => (320, true),
+            Self::Back(_) => (1400, false),
         }
     }
 }
@@ -250,6 +255,9 @@ impl Decoder {
 
 /// A video that phones can play, with what is shown before it is.
 pub struct ReadyVideo {
+    pub look: VideoLook,
+    /// In seconds, exactly.
+    pub length: f64,
     pub path: PathBuf,
     pub preview: Vec<u8>,
     pub seconds: u32,
@@ -261,11 +269,125 @@ pub struct ReadyVideo {
 /// Gets a video ready to send, converting it into `folder` if needed. Slow
 /// for long videos, so it belongs on a thread of its own.
 pub fn prepare_video(path: &Path, folder: &Path) -> Result<ReadyVideo> {
+    with_video(|| unsafe { ready_video(path, folder) })
+}
+
+/// Runs `work` with Windows' video parts ready, on a thread of its own.
+pub fn with_video<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = Session::start().and_then(|_session| ready_video(path, folder));
+        let result = Session::start().and_then(|_session| work());
         CoUninitialize();
         result
+    }
+}
+
+/// Reads a video that phones can play already.
+pub fn ready(path: &Path) -> Result<ReadyVideo> {
+    let details = video::inspect(path)?;
+    unsafe { described(path.to_owned(), details) }
+}
+
+/// Makes a GIF into a short video without sound, which is how WhatsApp sends
+/// them. Nothing for one that does not move.
+pub fn prepare_gif(path: &Path, folder: &Path) -> Result<Option<ReadyVideo>> {
+    const LONGEST: u32 = 640;
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let steps = unsafe { gif_steps(&factory, &std::fs::read(path)?)? };
+    if steps.len() < 2 {
+        return Ok(None);
+    }
+    let name = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
+    std::fs::create_dir_all(folder)?;
+    let to = folder.join(format!("video-{name}.mp4"));
+    let small = |picture: sticker::Picture| even(sticker::shrink(picture, LONGEST));
+    let (mut at, mut writer) = (0.0, None);
+    for (picture, seconds) in steps {
+        let picture = small(picture);
+        if writer.is_none() {
+            writer = Some(video::Writer::new(&to, picture.width, picture.height, None)?);
+        }
+        if let Some(writer) = &writer {
+            writer.picture(&picture.data, at, seconds)?;
+        }
+        at += seconds;
+    }
+    writer.map_or(Ok(()), video::Writer::finish)?;
+    Ok(Some(ReadyVideo { look: VideoLook::Gif, ..ready(&to)? }))
+}
+
+/// Video needs even sides: an odd one loses its last row.
+fn even(picture: sticker::Picture) -> sticker::Picture {
+    let (width, height) = (picture.width & !1, picture.height & !1);
+    let rows = picture.data.chunks_exact(picture.width as usize * 4).take(height as usize);
+    sticker::Picture { width, height, data: rows.flat_map(|row| &row[..width as usize * 4]).copied().collect() }
+}
+
+/// The pictures of a GIF as they are seen, each with its time in seconds.
+/// Every one only holds what changed, so they are laid over each other.
+unsafe fn gif_steps(factory: &IWICImagingFactory, data: &[u8]) -> Result<Vec<(sticker::Picture, f64)>> {
+    const MOST: u32 = 600;
+    const LARGEST: u32 = 2_000;
+    unsafe {
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(data)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let number = |from: &IWICMetadataQueryReader, name: PCWSTR| {
+            let mut value = PROPVARIANT::default();
+            from.GetMetadataByName(name, &mut value).ok().and_then(|()| u32::try_from(&value).ok())
+        };
+        let about = decoder.GetMetadataQueryReader()?;
+        let side = |name| number(&about, name).filter(|side| (1..=LARGEST).contains(side)).ok_or_else(windows::core::Error::empty);
+        let (width, height) = (side(w!("/logscrdesc/Width"))?, side(w!("/logscrdesc/Height"))?);
+        // A video has no see-through parts; phones show those of a GIF white.
+        let mut page = vec![255u8; (width * height * 4) as usize];
+        let mut steps = Vec::new();
+        for at in 0..decoder.GetFrameCount()?.min(MOST) {
+            let frame = decoder.GetFrame(at)?;
+            let about = frame.GetMetadataQueryReader()?;
+            let of = |name| number(&about, name).unwrap_or(0);
+            let (left, top) = (of(w!("/imgdesc/Left")), of(w!("/imgdesc/Top")));
+            let (wait, disposal) = (of(w!("/grctlext/Delay")), of(w!("/grctlext/Disposal")));
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let (mut frame_width, mut frame_height) = (0, 0);
+            converter.GetSize(&mut frame_width, &mut frame_height)?;
+            if frame_width > LARGEST || frame_height > LARGEST {
+                return Err(windows::core::Error::empty());
+            }
+            let mut part = vec![0u8; (frame_width * frame_height * 4) as usize];
+            converter.CopyPixels(std::ptr::null(), frame_width * 4, &mut part)?;
+            let before = (disposal == 3).then(|| page.clone());
+            let mut lay = |clear: bool| {
+                for y in 0..frame_height.min(height.saturating_sub(top)) {
+                    for x in 0..frame_width.min(width.saturating_sub(left)) {
+                        let from = ((y * frame_width + x) * 4) as usize;
+                        let to = (((y + top) * width + x + left) * 4) as usize;
+                        if clear {
+                            page[to..to + 4].fill(255);
+                        } else if part[from + 3] > 127 {
+                            page[to..to + 3].copy_from_slice(&part[from..from + 3]);
+                        }
+                    }
+                }
+            };
+            lay(false);
+            let shown = page.clone();
+            match (disposal, before) {
+                (3, Some(before)) => page = before,
+                (2, _) => {
+                    for y in top.min(height)..(top + frame_height).min(height) {
+                        let row = (y * width) as usize * 4;
+                        page[row + left.min(width) as usize * 4..row + (left + frame_width).min(width) as usize * 4].fill(255);
+                    }
+                }
+                _ => {}
+            }
+            // Browsers take very short times for a mistake too.
+            let seconds = if wait < 2 { 0.1 } else { f64::from(wait) / 100.0 };
+            steps.push((sticker::Picture { width, height, data: shown }, seconds));
+        }
+        Ok(steps)
     }
 }
 
@@ -279,9 +401,15 @@ unsafe fn ready_video(path: &Path, folder: &Path) -> Result<ReadyVideo> {
             .map_or(0, |elapsed| elapsed.as_millis());
         std::fs::create_dir_all(folder)?;
         let made = folder.join(format!("video-{name}.mp4"));
-        video::convert(path, &made, &details)?;
+        video::convert(path, &made, &details, &video::Cut::whole(&details))?;
         made
     };
+    unsafe { described(path, details) }
+}
+
+/// A video with its size and a small picture.
+unsafe fn described(path: PathBuf, details: video::Details) -> Result<ReadyVideo> {
+    let length = details.seconds;
     let Frame { width, height, data } = details.frame;
     let preview = unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -290,7 +418,7 @@ unsafe fn ready_video(path: &Path, folder: &Path) -> Result<ReadyVideo> {
     };
     let size = std::fs::metadata(&path)?.len();
     let seconds = details.seconds.round().max(1.0) as u32;
-    Ok(ReadyVideo { path, preview, seconds, width, height, size })
+    Ok(ReadyVideo { look: VideoLook::Usual, length, path, preview, seconds, width, height, size })
 }
 
 pub struct Prepared {
@@ -546,5 +674,38 @@ mod tests {
         assert_eq!(images.take_wanted(), [Key::Preview(1)]);
         assert!(images.get(&Key::Preview(1)).is_none());
         assert!(images.take_wanted().is_empty(), "asked for once");
+    }
+}
+
+#[cfg(test)]
+mod gif_tests {
+    use super::*;
+
+    #[test]
+    fn a_gif_becomes_a_silent_video_with_all_its_pictures() {
+        let folder = std::env::temp_dir().join(format!("rustywhats-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("moving.gif");
+        std::fs::write(&path, include_bytes!("../../tests/moving.gif")).unwrap();
+        let on_thread = std::thread::spawn(move || {
+            with_video(|| {
+                let made = prepare_gif(&path, &folder)?.unwrap();
+                let colors = [0.2, 0.65, 1.0].map(|at| {
+                    let frame = video::frame_at(&made.path, at, 200).unwrap();
+                    let pixel = |x: u32| {
+                        let at = ((50 * frame.width + x) * 4) as usize;
+                        let [b, g, r] = [0, 1, 2].map(|part| frame.data[at + part] > 110);
+                        (r, g, b)
+                    };
+                    (pixel(20), pixel(100))
+                });
+                std::fs::remove_dir_all(&folder).unwrap();
+                Ok((made.look, made.width, made.height, colors))
+            })
+        });
+        let (look, width, height, colors) = on_thread.join().unwrap().unwrap();
+        let (red, blue, green) = ((true, false, false), (false, false, true), (false, true, false));
+        assert_eq!((look, width, height), (VideoLook::Gif, 130, 100));
+        assert_eq!(colors, [(red, red), (blue, red), (blue, green)]);
     }
 }

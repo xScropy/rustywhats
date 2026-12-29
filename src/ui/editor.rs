@@ -21,6 +21,9 @@ const LETTERS: f32 = 0.055;
 /// The least that can be left of a side.
 const LEAST: f32 = 0.08;
 const GRIP: f32 = 22.0;
+/// Side of the blocks a blurred part is made of. Letters and faces must be
+/// gone, not only hard to read.
+const BLOCK: f32 = 0.028;
 
 type Point = (f32, f32);
 
@@ -29,6 +32,8 @@ pub enum Tool {
     Crop,
     Draw,
     Write,
+    /// Makes a part unreadable.
+    Blur,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +53,8 @@ pub enum Press {
 enum Mark {
     Line { points: Vec<Point>, color: u32 },
     Text { at: Point, text: String, color: u32 },
+    /// Between two corners.
+    Blur { from: Point, to: Point },
 }
 
 /// What was done to a photo. The part kept is left, top, right and bottom.
@@ -75,6 +82,7 @@ impl Edits {
             match mark {
                 Mark::Line { points, .. } => points.iter_mut().for_each(|point| *point = turned(*point)),
                 Mark::Text { at, .. } => *at = turned(*at),
+                Mark::Blur { from, to } => (*from, *to) = (turned(*from), turned(*to)),
             }
         }
     }
@@ -87,6 +95,7 @@ enum Drag {
     Move(Point),
     Line,
     Text(usize, Point),
+    Blur,
 }
 
 pub struct Editor {
@@ -113,11 +122,59 @@ fn turned(picture: &Pixels) -> Pixels {
     Pixels { id: picture.id ^ (1 << 62) | 1 << 61, width: picture.height, height: picture.width, data }
 }
 
-fn draw_marks(canvas: &Canvas, engine: &TextEngine, edits: &Edits, place: Rect) -> Result<()> {
+/// The average colour of a part of the picture, given in parts of its sides.
+fn average(picture: &Pixels, (left, top): Point, (right, bottom): Point) -> u32 {
+    let side = |part: f32, length: u32| ((part.clamp(0.0, 1.0) * length as f32) as u32).min(length - 1);
+    let (columns, rows) = (side(left, picture.width)..=side(right, picture.width), side(top, picture.height)..=side(bottom, picture.height));
+    let step = |range: &std::ops::RangeInclusive<u32>| ((range.end() - range.start()) / 12 + 1) as usize;
+    let (mut sum, mut count) = ([0u32; 3], 0);
+    for y in rows.clone().step_by(step(&rows)) {
+        for x in columns.clone().step_by(step(&columns)) {
+            let at = ((y * picture.width + x) * 4) as usize;
+            for (total, value) in sum.iter_mut().zip(&picture.data[at..at + 3]) {
+                *total += u32::from(*value);
+            }
+            count += 1;
+        }
+    }
+    let [blue, green, red] = sum.map(|total| total / count.max(1));
+    red << 16 | green << 8 | blue
+}
+
+fn draw_blur(canvas: &Canvas, picture: &Pixels, from: Point, to: Point, place: Rect) -> Result<()> {
+    let (left, right) = (from.0.min(to.0), from.0.max(to.0));
+    let (top, bottom) = (from.1.min(to.1), from.1.max(to.1));
+    let block = place.width.max(place.height) * BLOCK;
+    let (wide, high) = (block / place.width, block / place.height);
+    canvas.sharp(|| {
+        let mut y = top;
+        while y < bottom {
+            let mut x = left;
+            while x < right {
+                let end = ((x + wide).min(right), (y + high).min(bottom));
+                let color = average(picture, (x, y), end);
+                // A little over each other, so nothing shows between them.
+                let cell = Rect {
+                    x: place.x + x * place.width,
+                    y: place.y + y * place.height,
+                    width: (end.0 - x) * place.width + 1.0,
+                    height: (end.1 - y) * place.height + 1.0,
+                };
+                canvas.fill(cell, color)?;
+                x += wide;
+            }
+            y += high;
+        }
+        Ok(())
+    })
+}
+
+fn draw_marks(canvas: &Canvas, engine: &TextEngine, picture: &Pixels, edits: &Edits, place: Rect) -> Result<()> {
     let longest = place.width.max(place.height);
     let on = |(x, y): Point| (place.x + x * place.width, place.y + y * place.height);
     for mark in &edits.marks {
         match mark {
+            Mark::Blur { from, to } => draw_blur(canvas, picture, *from, *to, place)?,
             Mark::Line { points, color } => {
                 let points: Vec<Point> = points.iter().map(|point| on(*point)).collect();
                 canvas.line(&points, longest * LINE, *color)?;
@@ -153,7 +210,7 @@ pub fn finish(mut picture: Pixels, edits: &Edits) -> Result<Pixels> {
     let place = Rect { x: -(left * width).round(), y: -(top * height).round(), width, height };
     let engine = TextEngine::new(16.0)?;
     unsafe { canvas.target.BeginDraw() };
-    let drawn = canvas.picture(place, 0.0, &picture).and_then(|()| draw_marks(&canvas, &engine, edits, place));
+    let drawn = canvas.picture(place, 0.0, &picture).and_then(|()| draw_marks(&canvas, &engine, &picture, edits, place));
     unsafe { canvas.target.EndDraw(None, None)? };
     drawn?;
     let data = canvas.with_pixels(|pixels, stride| {
@@ -200,14 +257,15 @@ impl Editor {
         }
     }
 
-    fn buttons(area: Rect) -> [(Rect, Press, &'static str); 5] {
+    fn buttons(area: Rect) -> [(Rect, Press, &'static str); 6] {
         let place = |at: usize| Rect { x: area.x + 20.0 + at as f32 * 50.0, y: area.y + 12.0, width: 44.0, height: 40.0 };
         [
             (place(0), Press::Tool(Tool::Crop), icon::CROP),
             (place(1), Press::Tool(Tool::Draw), icon::EDIT),
             (place(2), Press::Tool(Tool::Write), icon::LETTERS),
-            (place(3), Press::Turn, icon::TURN),
-            (place(4), Press::Undo, icon::UNDO),
+            (place(3), Press::Tool(Tool::Blur), icon::BLUR),
+            (place(4), Press::Turn, icon::TURN),
+            (place(5), Press::Undo, icon::UNDO),
         ]
     }
 
@@ -246,7 +304,7 @@ impl Editor {
             return press;
         }
         let color = (0..COLORS.len()).find(|at| Self::color_place(area, *at).contains(x, y));
-        if let Some(color) = color.filter(|_| self.tool != Tool::Crop) {
+        if let Some(color) = color.filter(|_| matches!(self.tool, Tool::Draw | Tool::Write)) {
             return Press::Color(color);
         }
         let is_near = self.photo(area).is_some_and(|photo| {
@@ -307,6 +365,11 @@ impl Editor {
                 self.edits.marks.push(Mark::Line { points: vec![at], color: COLORS[self.color] });
                 Some(Drag::Line)
             }
+            Tool::Blur => {
+                let at = (at.0.clamp(0.0, 1.0), at.1.clamp(0.0, 1.0));
+                self.edits.marks.push(Mark::Blur { from: at, to: at });
+                Some(Drag::Blur)
+            }
             Tool::Write => {
                 let near = |mark: &Mark| match mark {
                     Mark::Text { at: place, text, .. } => {
@@ -315,7 +378,7 @@ impl Editor {
                         ((place.0 - at.0) * photo.width).abs() < half
                             && ((place.1 - at.1) * photo.height).abs() < longest * LETTERS
                     }
-                    Mark::Line { .. } => false,
+                    Mark::Line { .. } | Mark::Blur { .. } => false,
                 };
                 self.edits.marks.iter().rposition(near).map(|index| Drag::Text(index, at))
             }
@@ -348,6 +411,11 @@ impl Editor {
                     points.push(at);
                 }
             }
+            Drag::Blur => {
+                if let Some(Mark::Blur { to, .. }) = self.edits.marks.last_mut() {
+                    *to = at;
+                }
+            }
             Drag::Text(index, from) => {
                 if let Some(Mark::Text { at: place, .. }) = self.edits.marks.get_mut(*index) {
                     *place = ((place.0 + at.0 - from.0).clamp(0.0, 1.0), (place.1 + at.1 - from.1).clamp(0.0, 1.0));
@@ -359,6 +427,12 @@ impl Editor {
     }
 
     pub fn stop(&mut self) {
+        // A click alone covers nothing.
+        if let (Some(Drag::Blur), Some(Mark::Blur { from, to })) = (&self.drag, self.edits.marks.last())
+            && ((from.0 - to.0).abs() < 0.005 || (from.1 - to.1).abs() < 0.005)
+        {
+            self.edits.marks.pop();
+        }
         self.drag = None;
     }
 
@@ -387,7 +461,7 @@ impl Editor {
             return Ok(());
         };
         canvas.picture(photo, 0.0, picture)?;
-        canvas.clipped(photo, || draw_marks(canvas, engine, &self.edits, photo))?;
+        canvas.clipped(photo, || draw_marks(canvas, engine, picture, &self.edits, photo))?;
         let crop = self.crop_area(photo);
         // What is cut away is covered; the page behind is as dark.
         for shade in [
@@ -414,6 +488,11 @@ impl Editor {
                 canvas.fill_rounded(Rect { x: x - 6.0, y: y - 6.0, width: 12.0, height: 12.0 }, 4.0, theme.accent)?;
             }
             let hint = engine.label("Drag the corners to cut the photo", Style::Small, area.width - 56.0)?;
+            hint.draw(target, area.x + 28.0, area.bottom() - 40.0, &light);
+            return Ok(());
+        }
+        if self.tool == Tool::Blur {
+            let hint = engine.label("Drag over what nobody should see", Style::Small, area.width - 56.0)?;
             hint.draw(target, area.x + 28.0, area.bottom() - 40.0, &light);
             return Ok(());
         }
@@ -515,6 +594,30 @@ mod tests {
     }
 
     #[test]
+    fn a_blurred_part_keeps_no_detail_and_the_rest_stays() {
+        // Stripes, two pixels each, as letters are.
+        let stripes = || {
+            let data = (0..400 * 400).flat_map(|at| if at % 400 / 2 % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+            Pixels { id: 1, width: 400, height: 400, data }
+        };
+        let mut editor = Editor::new(0);
+        editor.show(stripes());
+        editor.tool = Tool::Blur;
+        let photo = editor.photo(AREA).unwrap();
+        let at = |x: f32, y: f32| (photo.x + x * photo.width, photo.y + y * photo.height);
+        editor.start(at(0.5, 0.5).0, at(0.5, 0.5).1, AREA);
+        editor.stop();
+        assert!(!editor.is_changed(), "a click covers nothing");
+        editor.start(at(0.75, 0.75).0, at(0.75, 0.75).1, AREA);
+        editor.drag(at(0.25, 0.25).0, at(0.25, 0.25).1, AREA);
+        editor.stop();
+        let done = finish(stripes(), &editor.edits).unwrap();
+        let greys: Vec<u8> = (110..290).map(|x| pixel(&done, x, 200)[0]).collect();
+        assert!(greys.iter().all(|grey| (90..165).contains(grey)), "{greys:?}");
+        assert_eq!((pixel(&done, 20, 20), pixel(&done, 22, 20)), ([255; 3], [0; 3]));
+    }
+
+    #[test]
     fn words_can_be_moved_and_taken_back() {
         let mut editor = editor();
         editor.tool = Tool::Write;
@@ -550,11 +653,11 @@ mod tests {
         let canvas = super::super::canvas::tests_surface(1100 * 2, 700, 96.0);
         let engine = TextEngine::new(16.0).unwrap();
         unsafe { canvas.target.BeginDraw() };
-        editor.paint(&canvas, &engine, &Theme::choose(super::super::theme::Look::Dark), AREA).unwrap();
+        editor.paint(&canvas, &engine, &Theme::choose(super::super::theme::Look::Dark, super::super::theme::Colors::Blue), AREA).unwrap();
         editor.tool = Tool::Crop;
         editor.turn();
         let beside = Rect { x: AREA.x + AREA.width + 40.0, ..AREA };
-        editor.paint(&canvas, &engine, &Theme::choose(super::super::theme::Look::Light), beside).unwrap();
+        editor.paint(&canvas, &engine, &Theme::choose(super::super::theme::Look::Light, super::super::theme::Colors::Blue), beside).unwrap();
         unsafe { canvas.target.EndDraw(None, None).unwrap() };
         canvas
             .with_pixels(|pixels, _| {

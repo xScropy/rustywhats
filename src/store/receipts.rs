@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::people::Person;
 use super::sync::{canonical, find_chat};
-use super::{NewMessage, Result, Status, Store, insert};
+use super::{Kind, NewMessage, Result, Status, Store, insert, preview_text};
 
 /// Times at which one person received, read and played a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,9 +20,27 @@ pub struct Reader {
     pub times: Times,
 }
 
+/// What one person did with a message: the emoji they reacted with, or the
+/// words they answered a status with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    pub person: Person,
+    pub text: String,
+    pub time: i64,
+    pub mine: bool,
+}
+
 /// Everything known about how a message has been received.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
+    /// Only your own messages say who has seen them.
+    pub mine: bool,
+    /// The latest first, like the two after it.
+    pub reactions: Vec<Response>,
+    /// Answers to a status, which arrive in each person's own chat.
+    pub replies: Vec<Response>,
+    /// People who put your status into theirs.
+    pub reshares: Vec<Response>,
     pub read: Vec<Reader>,
     pub delivered: Vec<Reader>,
     pub waiting: Vec<Person>,
@@ -84,9 +102,29 @@ impl Store {
                 [message_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )?;
-        let mut info = Info { complete: true, ..Default::default() };
-        if own_sender != "me" {
+        let mut info = Info { mine: own_sender == "me", complete: true, ..Default::default() };
+        info.reactions = self.responses(
+            "SELECT sender, 0, emoji, time FROM reactions
+             WHERE chat_id = ?1 AND remote_id = ?2 AND emoji <> '' ORDER BY time DESC",
+            chat_id,
+            &remote_id,
+        )?;
+        if !info.mine {
             return Ok(info);
+        }
+        if chat == super::statuses::CHAT {
+            info.replies = self.responses(
+                "SELECT sender, kind, text, time FROM messages
+                 WHERE quoted_sender = 'me' AND quoted_id = ?2 AND chat_id <> ?1 AND outgoing = 0 AND deleted = 0
+                 ORDER BY time DESC, id DESC",
+                chat_id,
+                &remote_id,
+            )?;
+            info.reshares = self.responses(
+                "SELECT person, 0, '', time FROM reshares WHERE chat_id = ?1 AND remote_id = ?2 ORDER BY time DESC",
+                chat_id,
+                &remote_id,
+            )?;
         }
         let mut heard = Vec::new();
         let mut statement = self.connection.prepare_cached(
@@ -116,6 +154,28 @@ impl Store {
             }
         }
         Ok(info)
+    }
+
+    /// Reads rows of person, kind, text and time.
+    fn responses(&self, sql: &str, chat_id: i64, remote_id: &str) -> Result<Vec<Response>> {
+        let mut statement = self.connection.prepare_cached(sql)?;
+        let rows = statement.query_map(params![chat_id, remote_id], |row| {
+            let text = preview_text(Kind::from_column(row.get(1)?), &row.get::<_, String>(2)?);
+            Ok((row.get::<_, String>(0)?, text, row.get(3)?))
+        })?;
+        rows.map(|row| {
+            let (jid, text, time) = row?;
+            let mine = jid == "me";
+            let person = match mine {
+                true => {
+                    let own = self.account()?.unwrap_or(jid);
+                    Person { jid: own, saved_name: "You".into(), ..Default::default() }
+                }
+                false => self.person(&jid)?,
+            };
+            Ok(Response { person, text, time, mine })
+        })
+        .collect()
     }
 
     /// Queues copies of a message for other chats, given as chat and the id

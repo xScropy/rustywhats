@@ -13,6 +13,8 @@ use crate::text::direction::normalize_for_search;
 
 /// WhatsApp's own limit for one forward.
 pub const MOST: usize = 5;
+/// The same words to more people at once look like advertising to WhatsApp.
+pub const MOST_WORDS: usize = 20;
 const ROW: f32 = 54.0;
 const TOP: f32 = 112.0;
 const BOTTOM: f32 = 70.0;
@@ -27,6 +29,14 @@ pub enum Press {
     Send,
 }
 
+/// What a choice of people is for, when they are to be called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallWith {
+    New { video: bool },
+    /// Into the call that is going on.
+    More,
+}
+
 pub struct ForwardPage {
     pub messages: Vec<i64>,
     /// Send them without saying that they were forwarded.
@@ -37,17 +47,46 @@ pub struct ForwardPage {
     /// The group these people will be added to; without one they are for a
     /// status.
     pub group: Option<i64>,
+    /// They will make up a new group.
+    pub for_new: bool,
+    /// They are shared as contacts with this chat.
+    pub share_with: Option<i64>,
+    /// They are called together.
+    pub call: Option<CallWith>,
+    /// These words go to each of the chats chosen.
+    pub words: Option<String>,
     filter: String,
     scroll: f32,
 }
 
 impl ForwardPage {
     pub fn new(messages: Vec<i64>) -> Self {
-        Self { messages, plain: false, chosen: Vec::new(), people: None, group: None, filter: String::new(), scroll: 0.0 }
+        Self { messages, plain: false, chosen: Vec::new(), people: None, group: None, for_new: false, share_with: None, call: None, words: None, filter: String::new(), scroll: 0.0 }
     }
 
     pub fn to_group(people: Vec<Person>, chat_id: i64) -> Self {
         Self { group: Some(chat_id), ..Self::of_people(people, &[]) }
+    }
+
+    pub fn to_share(people: Vec<Person>, chat_id: i64) -> Self {
+        Self { share_with: Some(chat_id), ..Self::of_people(people, &[]) }
+    }
+
+    pub fn to_call(people: Vec<Person>, call: CallWith) -> Self {
+        Self { call: Some(call), ..Self::of_people(people, &[]) }
+    }
+
+    pub fn of_words(words: String) -> Self {
+        Self { words: Some(words), ..Self::new(Vec::new()) }
+    }
+
+    /// How many chats may be chosen.
+    pub fn most(&self) -> usize {
+        if self.words.is_some() { MOST_WORDS } else { MOST }
+    }
+
+    pub fn to_new_group(people: Vec<Person>) -> Self {
+        Self { for_new: true, ..Self::of_people(people, &[]) }
     }
 
     pub fn of_people(people: Vec<Person>, chosen: &[String]) -> Self {
@@ -94,7 +133,7 @@ impl ForwardPage {
             self.chosen.remove(at);
             return true;
         }
-        let room = self.people.is_some() || self.chosen.len() < MOST;
+        let room = self.people.is_some() || self.chosen.len() < self.most();
         if room {
             self.chosen.push(chat_id);
         }
@@ -127,7 +166,7 @@ impl ForwardPage {
 
     /// Adding every contact to a group is never meant.
     fn has_all(&self) -> bool {
-        self.people.is_some() && self.group.is_none()
+        self.people.is_some() && self.group.is_none() && !self.for_new && self.share_with.is_none()
     }
 
     fn all(area: Rect) -> Rect {
@@ -161,7 +200,7 @@ impl ForwardPage {
         if self.has_all() && Self::all(area).contains(x, y) {
             return Some(Press::All);
         }
-        if self.people.is_none() && Self::plain_place(area).contains(x, y) {
+        if self.people.is_none() && self.words.is_none() && Self::plain_place(area).contains(x, y) {
             return Some(Press::Plain);
         }
         if Self::send(area).contains(x, y) && !self.chosen.is_empty() {
@@ -188,6 +227,9 @@ impl ForwardPage {
         let target = &canvas.target;
         let column = Self::column(area);
         let title = match (self.group, &self.people) {
+            _ if self.share_with.is_some() => "Contacts to share",
+            _ if self.words.is_some() => "Send to several people",
+            _ if self.for_new => "Who will be in the group",
             (Some(_), _) => "Add to the group",
             (None, Some(_)) => "Who will see it",
             (None, None) => "Forward to",
@@ -199,7 +241,7 @@ impl ForwardPage {
             let label = engine.label("Everyone", Style::Small, all.width)?;
             label.draw(target, all.x + (all.width - label.width) / 2.0, all.y + 8.0, &ink);
         }
-        if self.people.is_none() {
+        if self.people.is_none() && self.words.is_none() {
             let place = Self::plain_place(area);
             canvas.fill_rounded(place, 10.0, if self.plain { theme.accent } else { theme.selected })?;
             let label = engine.label("Without “forwarded”", Style::Small, place.width)?;
@@ -242,9 +284,12 @@ impl ForwardPage {
         canvas.fill_rounded(send, 10.0, if ready { theme.accent } else { theme.selected })?;
         let text = match self.chosen.len() {
             0 if self.people.is_some() => "Choose at least one person".into(),
+            count if self.share_with.is_some() => format!("Share {count}"),
+            count if self.words.is_some() && count > 0 => format!("Send to {count}, to each by itself"),
+            count if self.for_new => format!("Go on with {count}"),
             count if self.group.is_some() => format!("Add {count}"),
             count if self.people.is_some() => format!("Show it to {count}"),
-            0 => format!("Choose up to {MOST} chats"),
+            0 => format!("Choose up to {} chats", self.most()),
             1 => "Forward to 1 chat".into(),
             count => format!("Forward to {count} chats"),
         };

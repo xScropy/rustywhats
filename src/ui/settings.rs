@@ -5,8 +5,8 @@ use windows::core::Result;
 use super::avatar;
 use super::canvas::{Canvas, Rect};
 use super::images::Images;
-use super::text::{Style, TextEngine, icon};
-use super::theme::{Look, Theme};
+use super::text::{FONTS, Style, TextEngine, USUAL_FONT, icon};
+use super::theme::{Colors, Look, Theme};
 use crate::accounts::Accounts;
 use crate::store::{self, Kind, Store};
 
@@ -19,14 +19,20 @@ pub enum Switch {
     Stickers,
     Alerts,
     AlertText,
+    Reactions,
     Tray,
     Motion,
     Typing,
+    Details,
+    Previews,
+    KeepArchived,
+    Spelling,
+    Compact,
 }
 
 /// Larger files wait for a click, whatever is switched on.
 const LARGEST: u64 = 25_000_000;
-const COUNT: usize = 10;
+const COUNT: usize = 16;
 /// Each with its name, where it is stored, and whether it starts on.
 const ALL: [(Switch, &str, &str, bool); COUNT] = [
     (Switch::Photos, "Photos", "auto.photos", false),
@@ -36,22 +42,48 @@ const ALL: [(Switch, &str, &str, bool); COUNT] = [
     (Switch::Stickers, "Stickers", "auto.stickers", true),
     (Switch::Alerts, "Tell me about new messages", "alerts", true),
     (Switch::AlertText, "Show the message in the notice", "alerts.text", true),
+    (Switch::Reactions, "Tell me about reactions", "alerts.reactions", true),
     (Switch::Tray, "Keep running beside the clock when closed", "tray", true),
     (Switch::Motion, "Moving stickers move by themselves", "motion", true),
     (Switch::Typing, "Show others when I am typing", "typing", true),
+    (Switch::Details, "Details beside the chat, where there is room", "details", true),
+    (Switch::Previews, "Links I send show a preview", "account.previews", true),
+    (Switch::KeepArchived, "Archived chats stay archived", "account.keep_archived", true),
+    (Switch::Spelling, "Underline words that look wrong", "spelling", true),
+    (Switch::Compact, "Compact: chats and messages closer together", "compact", false),
 ];
+const SIZE: &str = "size";
+/// In percent, with how each is stored and shown.
+const SIZES: [(u32, &str, &str); 6] =
+    [(80, "80", "80%"), (90, "90", "90%"), (100, "100", "100%"), (110, "110", "110%"), (125, "125", "125%"), (150, "150", "150%")];
+/// Of messages alone.
+const WORDS: [f32; 5] = [13.0, 15.0, 17.0, 20.0, 24.0];
+const COLORS: [(Colors, &str, &str); 3] =
+    [(Colors::Green, "green", "WhatsApp"), (Colors::Blue, "blue", "Blue"), (Colors::Orange, "orange", "Orange")];
+/// How long messages of new chats stay.
+const LASTS: [(u32, &str); 4] = [(0, "Off"), (86_400, "24 hours"), (604_800, "7 days"), (7_776_000, "90 days")];
 const LOOK: &str = "look";
 const LOOKS: [(Look, &str); 3] = [(Look::System, "Like Windows"), (Look::Light, "Light"), (Look::Dark, "Dark")];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     on: [bool; COUNT],
     pub look: Look,
+    /// How large everything is drawn, in percent.
+    pub size: u32,
+    pub colors: Colors,
+    pub lasts: u32,
+    pub font: String,
+    /// Size of what people write.
+    pub words: f32,
+    /// Widths chosen for the columns.
+    pub side: Option<f32>,
+    pub beside: Option<f32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { on: ALL.map(|(.., starts_on)| starts_on), look: Look::System }
+        Self { on: ALL.map(|(.., starts_on)| starts_on), look: Look::System, size: 100, colors: Colors::Green, lasts: 0, font: USUAL_FONT.into(), words: 15.0, side: None, beside: None }
     }
 }
 
@@ -63,6 +95,23 @@ impl Settings {
                 settings.on[switch as usize] = value == "1";
             }
         }
+        let size = store.setting(SIZE)?;
+        settings.size = SIZES.iter().find(|(_, kept, _)| size.as_deref() == Some(kept)).map_or(100, |(size, ..)| *size);
+        let colors = store.setting("colors")?;
+        let kept = COLORS.iter().find(|(_, kept, _)| colors.as_deref() == Some(kept));
+        settings.colors = kept.map_or(Colors::Green, |(colors, ..)| *colors);
+        let own = colors.as_deref().and_then(|color| color.strip_prefix('#')).and_then(|color| u32::from_str_radix(color, 16).ok());
+        if let Some(own) = own {
+            settings.colors = Colors::Own(own & 0xFF_FFFF);
+        }
+        if let Some(font) = store.setting("font")?.filter(|font| FONTS.contains(&font.as_str())) {
+            settings.font = font;
+        }
+        let number = |name| -> store::Result<Option<f32>> { Ok(store.setting(name)?.and_then(|value| value.parse().ok())) };
+        settings.words = number("words")?.filter(|size| WORDS.contains(size)).unwrap_or(15.0);
+        settings.side = number("side.width")?.filter(|width| *width > 100.0);
+        settings.beside = number("beside.width")?.filter(|width| *width > 100.0);
+        settings.lasts = store.setting("account.lasts")?.and_then(|seconds| seconds.parse().ok()).unwrap_or(0);
         let look = store.setting(LOOK)?;
         settings.look = match look.as_deref() {
             Some("light") => Look::Light,
@@ -93,6 +142,24 @@ impl Settings {
         (LOOK, value)
     }
 
+    pub fn set_colors(&mut self, colors: Colors) -> (&'static str, &'static str) {
+        self.colors = colors;
+        ("colors", COLORS.iter().find(|(one, ..)| *one == colors).map_or("green", |(_, kept, _)| kept))
+    }
+
+    /// Takes the nearest size there is.
+    pub fn set_size(&mut self, wanted: u32) -> (&'static str, &'static str) {
+        let (size, kept, _) = SIZES.into_iter().min_by_key(|(size, ..)| size.abs_diff(wanted)).unwrap_or(SIZES[2]);
+        self.size = size;
+        (SIZE, kept)
+    }
+
+    /// The next larger or smaller size, or the usual one for 0.
+    pub fn size_after(&self, step: isize) -> u32 {
+        let at = SIZES.iter().position(|(size, ..)| *size == self.size).unwrap_or(2);
+        if step == 0 { 100 } else { SIZES[at.saturating_add_signed(step).min(SIZES.len() - 1)].0 }
+    }
+
     /// Whether a file comes by itself, without a click.
     pub fn fetches(&self, kind: Kind, size: u64) -> bool {
         let switch = match kind {
@@ -107,11 +174,21 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Press {
     Close,
     Flip(Switch),
     Look(Look),
+    Size(u32),
+    Colors(Colors),
+    Lasts(u32),
+    /// Size of the words in messages.
+    Words(f32),
+    /// Questions for one of many.
+    Font,
+    OwnColor,
+    Background,
+    SaveFolder,
     /// Opens another account, by its place in the list.
     Account(usize),
     AddAccount,
@@ -135,11 +212,15 @@ pub struct Shown<'a> {
     pub can_log_out: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Item {
     Heading(&'static str),
     Note(&'static str),
     Looks,
+    Sizes,
+    Colors,
+    Lasts,
+    Words,
     Switch(Switch),
     Account(usize),
     Button(&'static str, Press),
@@ -167,8 +248,8 @@ fn close(area: Rect) -> Rect {
     Rect { x: area.x + area.width - 56.0, y: area.y + 12.0, width: 40.0, height: 40.0 }
 }
 
-fn look_place(row: Rect, index: usize) -> Rect {
-    let width = row.width / LOOKS.len() as f32;
+fn part_place(row: Rect, index: usize, count: usize) -> Rect {
+    let width = row.width / count as f32;
     Rect { x: row.x + index as f32 * width + 4.0, y: row.y + 4.0, width: width - 8.0, height: row.height - 8.0 }
 }
 
@@ -177,17 +258,33 @@ impl SettingsPage {
         let mut items = vec![
             Item::Heading("Look"),
             Item::Looks,
+            Item::Colors,
+            Item::Button("A colour of my own…", Press::OwnColor),
+            Item::Button("Picture behind the messages…", Press::Background),
+            Item::Button("Font…", Press::Font),
+            Item::Note("Size of the words in messages"),
+            Item::Words,
+            Item::Note("Size of everything. Ctrl with + or - changes it too."),
+            Item::Sizes,
+            Item::Switch(Switch::Compact),
+            Item::Switch(Switch::Details),
             Item::Switch(Switch::Motion),
+            Item::Switch(Switch::Spelling),
             Item::Heading("Notices"),
         ];
-        items.extend([Switch::Alerts, Switch::AlertText, Switch::Tray].map(Item::Switch));
+        items.extend([Switch::Alerts, Switch::AlertText, Switch::Reactions, Switch::Tray].map(Item::Switch));
         items.push(Item::Heading("Privacy"));
         items.push(Item::Switch(Switch::Typing));
+        items.push(Item::Heading("WhatsApp, on your phone too"));
+        items.extend([Switch::Previews, Switch::KeepArchived].map(Item::Switch));
+        items.push(Item::Note("Messages of new chats disappear after"));
+        items.push(Item::Lasts);
         items.push(Item::Heading("Download by itself"));
         items.push(Item::Note("For messages on screen, up to 25 MB each. The rest wait for a click."));
         items.extend(
             [Switch::Photos, Switch::Videos, Switch::Voice, Switch::Files, Switch::Stickers].map(Item::Switch),
         );
+        items.push(Item::Button("Where files are saved, and what is on its way…", Press::SaveFolder));
         let Some(accounts) = shown.accounts else { return items };
         items.push(Item::Heading("Accounts"));
         items.push(Item::Note("Only the open account sends and receives. Click another to change to it."));
@@ -242,8 +339,28 @@ impl SettingsPage {
             Item::Looks => LOOKS
                 .iter()
                 .enumerate()
-                .find(|(index, _)| look_place(place, *index).contains(x, y))
+                .find(|(index, _)| part_place(place, *index, LOOKS.len()).contains(x, y))
                 .map(|(_, (look, _))| Press::Look(*look)),
+            Item::Colors => COLORS
+                .into_iter()
+                .enumerate()
+                .find(|(index, _)| part_place(place, *index, COLORS.len()).contains(x, y))
+                .map(|(_, (colors, ..))| Press::Colors(colors)),
+            Item::Words => WORDS
+                .into_iter()
+                .enumerate()
+                .find(|(index, _)| part_place(place, *index, WORDS.len()).contains(x, y))
+                .map(|(_, size)| Press::Words(size)),
+            Item::Lasts => LASTS
+                .into_iter()
+                .enumerate()
+                .find(|(index, _)| part_place(place, *index, LASTS.len()).contains(x, y))
+                .map(|(_, (seconds, _))| Press::Lasts(seconds)),
+            Item::Sizes => SIZES
+                .iter()
+                .enumerate()
+                .find(|(index, _)| part_place(place, *index, SIZES.len()).contains(x, y))
+                .map(|(_, (size, ..))| Press::Size(*size)),
             Item::Heading(_) | Item::Note(_) => None,
         }
     }
@@ -265,6 +382,15 @@ impl SettingsPage {
         let place = close(area);
         engine.label(icon::CLOSE, Style::Icon, 30.0)?.draw(target, place.x + 11.0, place.y + 10.0, &muted);
         let list = Rect { x: area.x, width: area.width, ..column };
+        let paint_part = |part: Rect, name: &str, chosen: bool| -> Result<()> {
+            if chosen {
+                canvas.fill_rounded(part, 9.0, theme.accent)?;
+            }
+            let label = engine.label(name, Style::Body, part.width - 8.0)?;
+            let x = part.x + (part.width - label.width) / 2.0;
+            label.draw(target, x, part.y + 9.0, if chosen { &on_accent } else { &ink });
+            Ok(())
+        };
         canvas.clipped(list, || {
             for (item, place) in self.places(shown, area) {
                 if place.bottom() < list.y || place.y > list.bottom() {
@@ -280,14 +406,31 @@ impl SettingsPage {
                     Item::Looks => {
                         canvas.fill_rounded(place, 12.0, theme.panel)?;
                         for (index, (look, name)) in LOOKS.into_iter().enumerate() {
-                            let part = look_place(place, index);
-                            let chosen = look == shown.settings.look;
-                            if chosen {
-                                canvas.fill_rounded(part, 9.0, theme.accent)?;
-                            }
-                            let label = engine.label(name, Style::Body, part.width - 8.0)?;
-                            let x = part.x + (part.width - label.width) / 2.0;
-                            label.draw(target, x, part.y + 9.0, if chosen { &on_accent } else { &ink });
+                            paint_part(part_place(place, index, LOOKS.len()), name, look == shown.settings.look)?;
+                        }
+                    }
+                    Item::Colors => {
+                        canvas.fill_rounded(place, 12.0, theme.panel)?;
+                        for (index, (colors, _, name)) in COLORS.into_iter().enumerate() {
+                            paint_part(part_place(place, index, COLORS.len()), name, colors == shown.settings.colors)?;
+                        }
+                    }
+                    Item::Words => {
+                        canvas.fill_rounded(place, 12.0, theme.panel)?;
+                        for (index, (size, name)) in WORDS.into_iter().zip(["Small", "Usual", "Large", "Larger", "Largest"]).enumerate() {
+                            paint_part(part_place(place, index, WORDS.len()), name, size == shown.settings.words)?;
+                        }
+                    }
+                    Item::Lasts => {
+                        canvas.fill_rounded(place, 12.0, theme.panel)?;
+                        for (index, (seconds, name)) in LASTS.into_iter().enumerate() {
+                            paint_part(part_place(place, index, LASTS.len()), name, seconds == shown.settings.lasts)?;
+                        }
+                    }
+                    Item::Sizes => {
+                        canvas.fill_rounded(place, 12.0, theme.panel)?;
+                        for (index, (size, _, name)) in SIZES.into_iter().enumerate() {
+                            paint_part(part_place(place, index, SIZES.len()), name, size == shown.settings.size)?;
                         }
                     }
                     Item::Switch(switch) => {
@@ -326,7 +469,7 @@ impl SettingsPage {
     }
 }
 
-fn paint_switch(canvas: &Canvas, theme: &Theme, row: Rect, on: bool) -> Result<()> {
+pub(super) fn paint_switch(canvas: &Canvas, theme: &Theme, row: Rect, on: bool) -> Result<()> {
     let track = Rect { x: row.x + row.width - 58.0, y: row.y + 13.0, width: 42.0, height: 22.0 };
     canvas.fill_rounded(track, 8.0, if on { theme.accent } else { theme.line })?;
     let x = if on { track.x + track.width - 20.0 } else { track.x + 3.0 };
@@ -345,10 +488,17 @@ mod tests {
         let mut store = Store::in_memory().unwrap();
         let mut settings = Settings::load(&store).unwrap();
         assert!(settings.fetches(Kind::Voice, 0) && !settings.fetches(Kind::Photo, 0));
-        for (key, value) in [settings.flip(Switch::Photos), settings.flip(Switch::Voice), settings.set_look(Look::Dark)] {
+        for (key, value) in [settings.flip(Switch::Photos), settings.flip(Switch::Voice), settings.set_look(Look::Dark), settings.set_size(124), settings.set_colors(Colors::Orange)] {
             store.set_setting(key, value).unwrap();
         }
         assert_eq!(Settings::load(&store).unwrap(), settings);
+        store.set_setting("colors", "#7f3fbf").unwrap();
+        store.set_setting("font", "No such font").unwrap();
+        let loaded = Settings::load(&store).unwrap();
+        assert_eq!((loaded.colors, loaded.font.as_str()), (Colors::Own(0x7F3FBF), USUAL_FONT));
+        assert_eq!((settings.size, settings.size_after(1), settings.size_after(-1), settings.size_after(0)), (125, 150, 110, 100));
+        settings.set_size(150);
+        assert_eq!(settings.size_after(1), 150, "no larger than the largest");
         assert!(settings.fetches(Kind::Photo, LARGEST) && !settings.fetches(Kind::Photo, LARGEST + 1));
         assert!(!settings.fetches(Kind::Voice, 0) && !settings.fetches(Kind::Text, 0));
     }
@@ -356,9 +506,9 @@ mod tests {
     /// Scrolls through the page and collects everything a click can do.
     fn presses(page: &mut SettingsPage, shown: &Shown) -> Vec<Press> {
         let mut found = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..60 {
             for y in (TOP as i32 + 2..598).step_by(8) {
-                for x in [330, 550, 770] {
+                for x in (320..790).step_by(30) {
                     if let Some(press) = page.hit(x as f32, y as f32, shown, AREA)
                         && !found.contains(&press)
                     {
@@ -383,6 +533,11 @@ mod tests {
         let found = presses(&mut page, &shown);
         assert!(ALL.iter().all(|(switch, ..)| found.contains(&Press::Flip(*switch))));
         assert!(LOOKS.iter().all(|(look, _)| found.contains(&Press::Look(*look))));
+        assert!(WORDS.iter().all(|size| found.contains(&Press::Words(*size))));
+        assert!([Press::Font, Press::OwnColor, Press::Background].iter().all(|press| found.contains(press)));
+        assert!(LASTS.iter().all(|(seconds, _)| found.contains(&Press::Lasts(*seconds))));
+        assert!(COLORS.iter().all(|(colors, ..)| found.contains(&Press::Colors(*colors))));
+        assert!(SIZES.iter().all(|(size, ..)| found.contains(&Press::Size(*size))));
         assert!(found.contains(&Press::AddAccount) && found.contains(&Press::AskLogOut));
         assert!(!found.contains(&Press::Account(0)), "the open account has nothing to change to");
         assert!(!found.iter().any(|press| matches!(press, Press::LogOut { .. })));

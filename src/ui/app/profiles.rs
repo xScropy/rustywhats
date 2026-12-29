@@ -8,7 +8,7 @@ use super::super::profile::{Field, Press, ProfilePage};
 use super::super::sidebar::Open;
 use super::actions::Modal;
 use super::{App, Event};
-use crate::link::Command;
+use crate::link::{AccountChange, Command};
 use crate::store::people::Person;
 use crate::store::shelves::Shelf;
 
@@ -91,6 +91,7 @@ impl App {
                 let text = match field {
                     Field::Name => page.person.push_name.clone(),
                     Field::About => page.person.about.clone(),
+                    Field::Note => String::new(),
                     Field::Saved if page.person.saved_name.is_empty() => page.person.push_name.clone(),
                     Field::Saved => page.person.saved_name.clone(),
                 };
@@ -129,6 +130,7 @@ impl App {
             }
             Some(Field::Name) => Some(Command::SetName(text)),
             Some(Field::About) => Some(Command::SetAbout(text)),
+            Some(Field::Note) => Some(Command::Account(AccountChange::Note(text))),
             Some(Field::Saved) if text.is_empty() => None,
             Some(Field::Saved) => {
                 page.person.saved_name = text.clone();

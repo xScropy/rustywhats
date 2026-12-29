@@ -6,33 +6,48 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_NORMAL,
-    HFONT, OUT_DEFAULT_PRECIS,
+    GetDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    TextOutW,
 };
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
-use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL};
+use windows::Win32::UI::Controls::{EM_CHARFROMPOS, EM_GETLINECOUNT, EM_GETRECT, EM_GETSEL, EM_REPLACESEL};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, Result, w};
+use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 
 use crate::text::direction::{Direction, paragraphs};
 
 /// Not real keys: Alt with an arrow, as told to the parent.
 pub const CHAT_ABOVE: VIRTUAL_KEY = VIRTUAL_KEY(0x1026);
 pub const CHAT_BELOW: VIRTUAL_KEY = VIRTUAL_KEY(0x1028);
+/// The box was clicked with the right button.
+pub const BOX_MENU: VIRTUAL_KEY = VIRTUAL_KEY(0x1029);
 
 pub struct Composer {
     pub hwnd: HWND,
     font: HFONT,
+    family: HSTRING,
     document: ITextDocument2,
     applied: RefCell<Vec<Direction>>,
     updating: Cell<bool>,
+    /// Said in the box while it is empty. The window holds its address.
+    cue: Box<Cue>,
+    was_empty: Cell<bool>,
+}
+
+#[derive(Default)]
+struct Cue {
+    text: Vec<u16>,
+    color: COLORREF,
+    /// The box itself does not tell which font it was given.
+    font: HFONT,
 }
 
 impl Composer {
@@ -79,9 +94,12 @@ impl Composer {
             let mut composer = Self {
                 hwnd,
                 font: HFONT::default(),
+                family: HSTRING::from("Segoe UI"),
                 document,
                 applied: RefCell::default(),
                 updating: Cell::new(false),
+                cue: Box::default(),
+                was_empty: Cell::new(true),
             };
             composer.set_font(font_size, dpi);
             Ok(composer)
@@ -98,6 +116,11 @@ impl Composer {
 
     /// Call when the parent receives `EN_CHANGE`.
     pub fn text_changed(&self) -> Result<()> {
+        let is_empty = unsafe { GetWindowTextLengthW(self.hwnd) } == 0;
+        if self.was_empty.replace(is_empty) != is_empty {
+            // The cue comes or goes.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, true) };
+        }
         // Setting a direction raises EN_CHANGE again.
         if self.updating.replace(true) {
             return Ok(());
@@ -150,6 +173,67 @@ impl Composer {
                 Some(LPARAM(text.as_ptr() as isize)),
             );
         }
+    }
+
+    /// Whether what is written takes a single line.
+    pub fn is_one_line(&self) -> bool {
+        unsafe { SendMessageW(self.hwnd, EM_GETLINECOUNT, None, None).0 <= 1 }
+    }
+
+    /// Draws a wave under these ranges, in UTF-16 units, and nowhere else.
+    pub fn underline(&self, ranges: &[(i32, i32)]) -> Result<()> {
+        if self.updating.replace(true) {
+            return Ok(());
+        }
+        let line = |start: i32, end: i32, kind: i32| unsafe {
+            self.document.Range2(start, end)?.GetFont2()?.SetUnderline(kind)
+        };
+        let result = unsafe {
+            // Like colour, it is not something the user typed.
+            self.document.Undo(tomSuspend.0).and_then(|_| {
+                let result = line(0, tomForward.0, tomNone.0)
+                    .and_then(|()| ranges.iter().try_for_each(|(start, end)| line(*start, *end, tomWave.0)));
+                self.document.Undo(tomResume.0)?;
+                result
+            })
+        };
+        self.updating.set(false);
+        result
+    }
+
+    /// The word at the mouse, with its place in the text.
+    pub fn word_at_mouse(&self) -> Option<(String, i32, i32)> {
+        unsafe {
+            let mut at = POINT::default();
+            GetCursorPos(&mut at).ok()?;
+            let _ = ScreenToClient(self.hwnd, &mut at);
+            let point = POINTL { x: at.x, y: at.y };
+            let near = SendMessageW(self.hwnd, EM_CHARFROMPOS, None, Some(LPARAM(&raw const point as isize))).0 as i32;
+            let units: Vec<u16> = self.text().ok()?.encode_utf16().collect();
+            let is_letter = |at: i32| {
+                let unit = usize::try_from(at).ok().and_then(|at| units.get(at));
+                unit.and_then(|unit| char::from_u32(u32::from(*unit))).is_some_and(|c| c.is_alphabetic() || c == '\'' || ('\u{064B}'..='\u{0652}').contains(&c))
+            };
+            let (mut from, mut to) = (near, near);
+            while is_letter(from - 1) {
+                from -= 1;
+            }
+            while is_letter(to) {
+                to += 1;
+            }
+            (to > from).then(|| (String::from_utf16_lossy(&units[from as usize..to as usize]), from, to))
+        }
+    }
+
+    pub fn replace(&self, from: i32, to: i32, text: &str) {
+        let mut range = CHARRANGE { cpMin: from, cpMax: to };
+        unsafe { SendMessageW(self.hwnd, EM_EXSETSEL, None, Some(LPARAM(&raw mut range as isize))) };
+        self.insert(text);
+    }
+
+    /// Cuts, copies or pastes, as the keys do.
+    pub fn edit(&self, message: u32) {
+        unsafe { SendMessageW(self.hwnd, message, None, None) };
     }
 
     /// The text before the caret.
@@ -210,6 +294,16 @@ impl Composer {
         self.text_changed()
     }
 
+    /// What the empty box says, and in which colour.
+    pub fn set_cue(&mut self, text: &str, rgb: u32) {
+        let color = COLORREF((rgb & 0xFF) << 16 | rgb & 0xFF00 | rgb >> 16 & 0xFF);
+        *self.cue = Cue { text: text.encode_utf16().collect(), color, font: self.font };
+        unsafe {
+            let _ = SetPropW(self.hwnd, CUE, Some(HANDLE((&raw const *self.cue).cast_mut().cast())));
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     pub fn set_colors(&self, text: u32, background: u32) {
         // COLORREF stores blue in the high byte.
         let swap = |rgb: u32| COLORREF((rgb & 0xFF) << 16 | rgb & 0xFF00 | rgb >> 16 & 0xFF);
@@ -245,6 +339,11 @@ impl Composer {
         Ok(if effects & tomParaEffectRTL.0 != 0 { Direction::Rtl } else { Direction::Ltr })
     }
 
+    /// The font used from the next [`set_font`](Self::set_font) on.
+    pub fn set_family(&mut self, family: &str) {
+        self.family = HSTRING::from(family);
+    }
+
     pub fn set_font(&mut self, font_size: f32, dpi: u32) {
         let height = -(font_size * dpi as f32 / 96.0).round() as i32;
         unsafe {
@@ -262,7 +361,7 @@ impl Composer {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 0,
-                w!("Segoe UI"),
+                &self.family,
             );
             SendMessageW(
                 self.hwnd,
@@ -270,6 +369,7 @@ impl Composer {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
+            self.cue.font = font;
             let previous = std::mem::replace(&mut self.font, font);
             if !previous.is_invalid() {
                 let _ = DeleteObject(previous.into());
@@ -281,13 +381,20 @@ impl Composer {
 impl Drop for Composer {
     fn drop(&mut self) {
         unsafe {
+            let _ = RemovePropW(self.hwnd, CUE);
             let _ = DeleteObject(self.font.into());
         }
     }
 }
 
 /// Marks the box while a list above it takes the arrow keys.
+const CUE: PCWSTR = w!("RustyWhatsCue");
 const LIST_OPEN: PCWSTR = w!("RustyWhatsListOpen");
+
+/// Keys that, with Ctrl, make everything larger or smaller.
+pub fn is_size_key(key: VIRTUAL_KEY) -> bool {
+    matches!(key, VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT | VK_0 | VK_NUMPAD0)
+}
 
 /// Keeps the box plain: pastes lose their formatting, and the shortcuts for
 /// bold, alignment and so on do nothing.
@@ -320,6 +427,12 @@ unsafe extern "system" fn filter_input(
                     SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&raw mut from as usize)), Some(LPARAM(&raw mut to as isize)));
                     from == to
                 };
+                if ctrl && notify != 0 && is_size_key(key) {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        let _ = PostMessageW(Some(parent), notify as u32, wparam, LPARAM(hwnd.0 as isize));
+                    }
+                    return LRESULT(0);
+                }
                 if ctrl && matches!(key, VK_B | VK_I) {
                     wrap_marked(hwnd, if key == VK_B { "*" } else { "_" });
                     return LRESULT(0);
@@ -357,9 +470,20 @@ unsafe extern "system" fn filter_input(
                 }
                 return LRESULT(0);
             }
+            WM_RBUTTONUP if notify != 0 => {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = PostMessageW(Some(parent), notify as u32, WPARAM(BOX_MENU.0 as usize), LPARAM(hwnd.0 as isize));
+                }
+                return LRESULT(0);
+            }
             WM_PASTE => {
                 paste_plain(hwnd);
                 return LRESULT(0);
+            }
+            WM_PAINT if GetWindowTextLengthW(hwnd) == 0 => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                paint_cue(hwnd);
+                return result;
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(filter_input), id);
@@ -367,6 +491,26 @@ unsafe extern "system" fn filter_input(
             _ => {}
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Writes the cue where the first letter will be.
+unsafe fn paint_cue(hwnd: HWND) {
+    unsafe {
+        // Set and removed by the box that owns it, on this thread.
+        let Some(cue) = (GetPropW(hwnd, CUE).0 as *const Cue).as_ref() else { return };
+        let mut room = RECT::default();
+        SendMessageW(hwnd, EM_GETRECT, None, Some(LPARAM(&raw mut room as isize)));
+        // The caret is drawn by turning colours round, so it must be away.
+        let _ = HideCaret(Some(hwnd));
+        let context = GetDC(Some(hwnd));
+        let before = SelectObject(context, cue.font.into());
+        SetBkMode(context, TRANSPARENT);
+        SetTextColor(context, cue.color);
+        let _ = TextOutW(context, room.left, room.top, &cue.text);
+        SelectObject(context, before);
+        ReleaseDC(Some(hwnd), context);
+        let _ = ShowCaret(Some(hwnd));
     }
 }
 

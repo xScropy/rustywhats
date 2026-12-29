@@ -18,6 +18,12 @@ pub enum ChatChange {
     Favorite(bool),
     Unread(bool),
     Blocked(bool),
+    /// New messages disappear after so many seconds; 0 for never.
+    Lasts(u32),
+    /// Deletes the messages, except those with a star.
+    Clear,
+    /// Takes the chat out of the list with all that was in it.
+    Delete,
 }
 
 impl Store {
@@ -52,7 +58,41 @@ impl Store {
                 Ok(())
             }
             ChatChange::Blocked(on) => self.set_blocked(&jid, on),
+            ChatChange::Lasts(seconds) => set("lasts", seconds.into()),
+            ChatChange::Clear => self.empty_chat(chat_id, false).map(drop),
+            ChatChange::Delete => self.empty_chat(chat_id, true).map(drop),
         }
+    }
+
+    /// Deletes a chat's messages: all with the chat itself, or those without a
+    /// star. Returns the files that no other message uses.
+    pub fn empty_chat(&mut self, chat_id: i64, whole: bool) -> Result<Vec<String>> {
+        let transaction = self.connection.transaction()?;
+        let gone = "chat_id = ?1 AND (?2 OR starred = 0)";
+        transaction.execute(
+            &format!("DELETE FROM messages_search WHERE rowid IN (SELECT id FROM messages WHERE {gone})"),
+            params![chat_id, whole],
+        )?;
+        let files: Vec<String> = transaction
+            .prepare(&format!("DELETE FROM messages WHERE {gone} RETURNING file"))?
+            .query_map(params![chat_id, whole], |row| row.get::<_, Option<String>>(0))?
+            .filter_map(Result::transpose)
+            .collect::<Result<_>>()?;
+        if whole {
+            transaction.execute("DELETE FROM chats WHERE id = ?1", [chat_id])?;
+        } else {
+            transaction.execute("UPDATE chats SET last_text = '', last_outgoing = 0, unread = 0 WHERE id = ?1", [chat_id])?;
+        }
+        // Forwarding does not copy a file, so another chat may still show it.
+        let files = files
+            .into_iter()
+            .filter_map(|file| {
+                let used = transaction.prepare_cached("SELECT 1 FROM messages WHERE file = ?1").and_then(|mut used| used.exists([&file]));
+                used.map(|used| (!used).then_some(file)).transpose()
+            })
+            .collect::<Result<_>>()?;
+        transaction.commit()?;
+        Ok(files)
     }
 
     pub fn set_blocked(&mut self, jid: &str, on: bool) -> Result<()> {

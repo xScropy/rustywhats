@@ -233,10 +233,12 @@ impl Store {
              DELETE FROM outbox; DELETE FROM messages; DELETE FROM chats;
              DELETE FROM contacts; DELETE FROM aliases; DELETE FROM history_parts;
              DELETE FROM reactions; DELETE FROM pictures;
-             DELETE FROM receipts; DELETE FROM members;
+             DELETE FROM receipts; DELETE FROM members; DELETE FROM reshares;
              DELETE FROM scheduled; DELETE FROM sealed; DELETE FROM calls;
              DELETE FROM pins; DELETE FROM poll_votes; DELETE FROM blocked; DELETE FROM favorite_chats;
-             DELETE FROM folder_chats; DELETE FROM reminders;
+             DELETE FROM folder_chats; DELETE FROM reminders; DELETE FROM notes;
+             DELETE FROM labels; DELETE FROM labelled;
+             DELETE FROM settings WHERE name LIKE 'chat.look.%';
              DELETE FROM settings WHERE name = 'chats_loaded';
              INSERT INTO messages_search (messages_search) VALUES ('delete-all');
              COMMIT;",
@@ -368,13 +370,15 @@ fn learn_alias(connection: &Connection, alias: &str, jid: &str) -> Result<()> {
     connection
         .prepare_cached("UPDATE OR IGNORE reactions SET sender = ?2 WHERE sender = ?1")?
         .execute([alias, jid])?;
-    for table in ["receipts", "members"] {
+    for table in ["receipts", "members", "reshares"] {
         connection
             .prepare_cached(&format!("UPDATE OR IGNORE {table} SET person = ?2 WHERE person = ?1"))?
             .execute([alias, jid])?;
         // What is left was already noted under the number.
         connection.prepare_cached(&format!("DELETE FROM {table} WHERE person = ?1"))?.execute([alias])?;
     }
+    connection.prepare_cached("UPDATE OR IGNORE notes SET jid = ?2 WHERE jid = ?1")?.execute([alias, jid])?;
+    connection.prepare_cached("UPDATE OR IGNORE labelled SET chat = ?2 WHERE chat = ?1")?.execute([alias, jid])?;
     connection.prepare_cached("UPDATE OR IGNORE pictures SET jid = ?2 WHERE jid = ?1")?.execute([alias, jid])?;
     // Ignored rows already exist under the other address and go with the chat.
     connection

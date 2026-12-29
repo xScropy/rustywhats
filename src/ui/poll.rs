@@ -17,6 +17,10 @@ pub enum Press {
     /// The question, or an answer after it.
     Line(usize),
     Many,
+    /// One answer is right, or no longer.
+    Quiz,
+    /// This line is the right answer.
+    Right(usize),
     Send,
 }
 
@@ -30,11 +34,14 @@ pub struct PollPage {
     pub at: usize,
     /// Whether several may be chosen.
     pub many: bool,
+    /// The line of the right answer, 0 until it is marked. Nothing when it
+    /// is no quiz.
+    pub right: Option<usize>,
 }
 
 impl PollPage {
     pub fn new(chat_id: i64) -> Self {
-        Self { chat_id, lines: vec![String::new(); 3], at: 0, many: false }
+        Self { chat_id, lines: vec![String::new(); 3], at: 0, many: false, right: None }
     }
 
     /// Keeps what was written in the open line, and offers one more.
@@ -65,8 +72,17 @@ impl PollPage {
         match (question.is_empty(), answers.len()) {
             (true, _) => Err("Write a question first."),
             (_, 0 | 1) => Err("Write at least two answers."),
+            _ if self.right.is_some() && self.right_place().is_none() => Err("Mark the right answer with the circle beside it."),
             _ => Ok((question, answers)),
         }
+    }
+
+    /// The place of the right answer among those that are written.
+    pub fn right_place(&self) -> Option<usize> {
+        let line = self.right.filter(|line| *line > 0)?;
+        let is_written = |text: &&String| !text.trim().is_empty();
+        self.lines.get(line).filter(|text| is_written(text))?;
+        Some(self.lines[1..line].iter().filter(is_written).count())
     }
 
     fn column(area: Rect) -> Rect {
@@ -76,8 +92,8 @@ impl PollPage {
 
     /// Lines come closer together where the window is low.
     fn step(&self, area: Rect) -> f32 {
-        let room = area.height - TOP - 130.0;
-        (room / self.lines.len() as f32).clamp(36.0, ROW)
+        let room = area.height - TOP - 168.0;
+        (room / self.lines.len() as f32).clamp(32.0, ROW)
     }
 
     fn line(&self, area: Rect, at: usize) -> Rect {
@@ -88,7 +104,7 @@ impl PollPage {
 
     pub fn field_area(&self, area: Rect) -> Rect {
         let line = self.line(area, self.at);
-        Rect { x: line.x + 14.0, y: line.y + (line.height - 24.0) / 2.0, width: line.width - 28.0, height: 24.0 }
+        Rect { x: line.x + 14.0, y: line.y + (line.height - 24.0) / 2.0, width: line.width - if self.has_circle(self.at) { 64.0 } else { 28.0 }, height: 24.0 }
     }
 
     fn many_place(&self, area: Rect) -> Rect {
@@ -96,9 +112,22 @@ impl PollPage {
         Rect { y: last.bottom() + 12.0, height: 34.0, ..last }
     }
 
-    fn send(&self, area: Rect) -> Rect {
+    fn quiz_place(&self, area: Rect) -> Rect {
         let many = self.many_place(area);
-        Rect { y: many.bottom() + 10.0, height: 42.0, ..many }
+        Rect { y: many.bottom(), ..many }
+    }
+
+    fn has_circle(&self, line: usize) -> bool {
+        self.right.is_some() && line > 0
+    }
+
+    fn circle(line: Rect) -> Rect {
+        Rect { x: line.x + line.width - 36.0, y: line.y + (line.height - 30.0) / 2.0, width: 30.0, height: 30.0 }
+    }
+
+    fn send(&self, area: Rect) -> Rect {
+        let quiz = self.quiz_place(area);
+        Rect { y: quiz.bottom() + 8.0, height: 42.0, ..quiz }
     }
 
     fn close(area: Rect) -> Rect {
@@ -112,10 +141,15 @@ impl PollPage {
         if self.many_place(area).contains(x, y) {
             return Some(Press::Many);
         }
+        if self.quiz_place(area).contains(x, y) {
+            return Some(Press::Quiz);
+        }
         if self.send(area).contains(x, y) {
             return Some(Press::Send);
         }
-        (0..self.lines.len()).find(|at| self.line(area, *at).contains(x, y)).map(Press::Line)
+        let at = (0..self.lines.len()).find(|at| self.line(area, *at).contains(x, y))?;
+        let on_circle = self.has_circle(at) && Self::circle(self.line(area, at)).contains(x, y);
+        Some(if on_circle { Press::Right(at) } else { Press::Line(at) })
     }
 
     pub fn paint(&self, canvas: &Canvas, engine: &TextEngine, theme: &Theme, area: Rect) -> Result<()> {
@@ -132,21 +166,36 @@ impl PollPage {
                 canvas.fill_rounded(edge, 11.0, theme.accent)?;
             }
             canvas.fill_rounded(place, 10.0, theme.field)?;
+            if self.has_circle(at) {
+                let circle = Self::circle(place);
+                let circle = Rect { x: circle.x + 5.0, y: circle.y + 5.0, width: 20.0, height: 20.0 };
+                let is_right = self.right == Some(at);
+                canvas.fill_rounded(circle, 10.0, if is_right { theme.accent } else { theme.line })?;
+                if is_right {
+                    let tick = engine.label("✓", Style::Small, 20.0)?;
+                    tick.draw(target, circle.x + (20.0 - tick.width) / 2.0, circle.y + 2.0, &canvas.brush(theme.on_accent)?);
+                }
+            }
             if at == self.at {
                 continue;
             }
             let hint = if at == 0 { "Question".to_owned() } else { format!("Answer {at}") };
             let (text, tone) = if text.is_empty() { (hint.as_str(), &muted) } else { (text.as_str(), &ink) };
-            engine.label(text, Style::Body, place.width - 28.0)?.draw(target, place.x + 14.0, place.y + place.height / 2.0 - 11.0, tone);
+            engine.label(text, Style::Body, place.width - if self.has_circle(at) { 64.0 } else { 28.0 })?.draw(target, place.x + 14.0, place.y + place.height / 2.0 - 11.0, tone);
         }
-        let many = self.many_place(area);
-        let mark = Rect { x: many.x + 2.0, y: many.y + 7.0, width: 20.0, height: 20.0 };
-        canvas.fill_rounded(mark, 6.0, if self.many { theme.accent } else { theme.line })?;
-        if self.many {
-            let tick = engine.label("✓", Style::Small, 20.0)?;
-            tick.draw(target, mark.x + (20.0 - tick.width) / 2.0, mark.y + 2.0, &canvas.brush(theme.on_accent)?);
+        let choices = [
+            (self.many_place(area), self.many, "Several answers may be chosen"),
+            (self.quiz_place(area), self.right.is_some(), "A quiz: one answer is right"),
+        ];
+        for (place, is_on, text) in choices {
+            let mark = Rect { x: place.x + 2.0, y: place.y + 7.0, width: 20.0, height: 20.0 };
+            canvas.fill_rounded(mark, 6.0, if is_on { theme.accent } else { theme.line })?;
+            if is_on {
+                let tick = engine.label("✓", Style::Small, 20.0)?;
+                tick.draw(target, mark.x + (20.0 - tick.width) / 2.0, mark.y + 2.0, &canvas.brush(theme.on_accent)?);
+            }
+            engine.label(text, Style::Body, place.width - 40.0)?.draw(target, place.x + 32.0, place.y + 6.0, &ink);
         }
-        engine.label("Several answers may be chosen", Style::Body, many.width - 40.0)?.draw(target, many.x + 32.0, many.y + 6.0, &ink);
         let (send, is_ready) = (self.send(area), self.ready().is_ok());
         canvas.fill_rounded(send, 10.0, if is_ready { theme.accent } else { theme.selected })?;
         let label = engine.label("Send poll", Style::Strong, send.width)?;
@@ -172,6 +221,12 @@ mod tests {
         page.write("كشري");
         assert_eq!(page.ready(), Ok(("نتغدى فين؟".into(), vec!["بيتزا".into(), "كشري".into()])));
         assert_eq!(page.lines.len(), 4, "there is room for another");
+        page.right = Some(0);
+        assert!(page.ready().is_err(), "a quiz needs its answer");
+        page.lines[1].clear();
+        page.lines[3] = "بيتزا".into();
+        page.right = Some(3);
+        assert_eq!(page.right_place(), Some(1), "empty lines do not count");
     }
 
     #[test]

@@ -4,13 +4,16 @@ pub mod calls;
 pub mod chats;
 pub mod changes;
 pub mod demo;
+pub mod details;
 pub mod people;
 pub mod folders;
 pub mod groups;
+pub mod labels;
 pub mod later;
 pub mod news;
 pub mod passing;
 pub mod receipts;
+pub mod search;
 pub mod shelves;
 pub mod statuses;
 pub mod stickers;
@@ -22,13 +25,15 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::text::direction::normalize_for_search;
+use self::labels::Label;
 use self::passing::Poll;
+use crate::text::parts;
 use crate::text::mentions::{self, Mention, user_part};
 
 pub type Result<T> = rusqlite::Result<T>;
 pub use rusqlite::Error;
 
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("schema_2.sql"), include_str!("schema_3.sql"), include_str!("schema_4.sql"), include_str!("schema_5.sql"), include_str!("schema_6.sql"), include_str!("schema_7.sql"), include_str!("schema_8.sql"), include_str!("schema_9.sql"), include_str!("schema_10.sql"), include_str!("schema_11.sql"), include_str!("schema_12.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("schema_2.sql"), include_str!("schema_3.sql"), include_str!("schema_4.sql"), include_str!("schema_5.sql"), include_str!("schema_6.sql"), include_str!("schema_7.sql"), include_str!("schema_8.sql"), include_str!("schema_9.sql"), include_str!("schema_10.sql"), include_str!("schema_11.sql"), include_str!("schema_12.sql"), include_str!("schema_13.sql"), include_str!("schema_14.sql"), include_str!("schema_15.sql"), include_str!("schema_16.sql"), include_str!("schema_17.sql"), include_str!("schema_18.sql")];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i64)]
@@ -68,12 +73,13 @@ pub enum Kind {
     Location = 8,
     Poll = 9,
     Other = 10,
+    Event = 11,
 }
 
 impl Kind {
     fn from_column(value: i64) -> Self {
         use Kind::*;
-        [Text, Photo, Video, Voice, Audio, File, Sticker, Contact, Location, Poll]
+        [Text, Photo, Video, Voice, Audio, File, Sticker, Contact, Location, Poll, Other, Event]
             .get(value as usize)
             .copied()
             .unwrap_or(Other)
@@ -92,6 +98,7 @@ impl Kind {
             Self::Contact => "Contact",
             Self::Location => "Location",
             Self::Poll => "Poll",
+            Self::Event => "Event",
             Self::Other => "Message type not supported yet",
         }
     }
@@ -114,6 +121,11 @@ pub struct Chat {
     pub blocked: bool,
     /// Written but not sent.
     pub draft: String,
+    pub labels: Vec<Label>,
+    /// Of a group: the community it belongs to, and whether it is where
+    /// that one's admins write to everybody.
+    pub community: String,
+    pub announcements: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +156,7 @@ pub struct Message {
     /// When to be reminded of it; 0 for never.
     pub remind_at: i64,
     pub poll: Option<Poll>,
+    pub labels: Vec<Label>,
     pub reactions: Vec<Reaction>,
 }
 
@@ -290,6 +303,7 @@ impl Message {
             starred: row.get(33)?,
             remind_at: row.get(34)?,
             poll: None,
+            labels: Vec::new(),
             reactions: Vec::new(),
         })
     }
@@ -360,6 +374,7 @@ impl Store {
     /// Chats in display order: pinned first, then most recent, and those put
     /// away last.
     pub fn chats(&self) -> Result<Vec<Chat>> {
+        let mut labels = self.chat_labels()?;
         self.connection
             .prepare_cached(
                 "SELECT id, jid, name, is_group, pinned, unread, last_time, last_text, last_outgoing,
@@ -367,14 +382,17 @@ impl Store {
                      EXISTS (SELECT 1 FROM favorite_chats f LEFT JOIN aliases a ON a.alias = f.jid
                              WHERE coalesce(a.jid, f.jid) = chats.jid),
                      EXISTS (SELECT 1 FROM blocked b LEFT JOIN aliases a ON a.alias = b.jid
-                             WHERE coalesce(a.jid, b.jid) = chats.jid)
+                             WHERE coalesce(a.jid, b.jid) = chats.jid),
+                     community, announcements
                  FROM chats WHERE jid NOT IN ('status@broadcast', 'stickers@mirsal')
                  ORDER BY archived, pinned DESC, last_time DESC",
             )?
             .query_map([], |row| {
+                let jid: String = row.get(1)?;
                 Ok(Chat {
                     id: row.get(0)?,
-                    jid: row.get(1)?,
+                    labels: labels.remove(&jid).unwrap_or_default(),
+                    jid,
                     name: row.get(2)?,
                     is_group: row.get(3)?,
                     pinned: row.get(4)?,
@@ -387,6 +405,8 @@ impl Store {
                     draft: row.get(11)?,
                     favorite: row.get(12)?,
                     blocked: row.get(13)?,
+                    community: row.get(14)?,
+                    announcements: row.get(15)?,
                 })
             })?
             .collect()
@@ -507,6 +527,10 @@ impl Store {
         for message in page {
             message.reactions = changes::reactions(&self.connection, message.chat_id, &message.remote_id)?;
             self.name_mentions(&mut message.mentions)?;
+            message.labels = self.message_labels(message.chat_id, &message.remote_id)?;
+            if message.kind == Kind::Event {
+                message.poll = self.poll(message.chat_id, &message.remote_id, &parts::event_answers())?;
+            }
             if message.kind == Kind::Poll {
                 message.poll = self.poll(message.chat_id, &message.remote_id, &message.media.extra)?;
             }

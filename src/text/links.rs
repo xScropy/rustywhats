@@ -112,8 +112,38 @@ fn has_known_ending(text: &str) -> bool {
     is_host(host) && ENDINGS.contains(&ending) && host.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// The code in a link that invites to a group.
+pub fn invite_code(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once("chat.whatsapp.com/")?;
+    let rest = rest.strip_prefix("invite/").unwrap_or(rest);
+    let code: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+    (code.len() >= 10).then_some(code)
+}
+
+/// The address of a call that can be joined, and whether it has video.
+pub fn call_link(text: &str) -> Option<(String, bool)> {
+    let (_, rest) = text.split_once("call.whatsapp.com/")?;
+    let (kind, rest) = rest.split_once('/')?;
+    let video = match kind.to_ascii_lowercase().as_str() {
+        "video" => true,
+        "voice" | "audio" => false,
+        _ => return None,
+    };
+    let token: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let kind = if video { "video" } else { "voice" };
+    (token.len() >= 8).then(|| (format!("https://call.whatsapp.com/{kind}/{token}"), video))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_call_link_is_told_from_others() {
+        let link = "https://call.whatsapp.com/video/AbCd1234efGH?x=1";
+        assert_eq!(call_link(link), Some(("https://call.whatsapp.com/video/AbCd1234efGH".into(), true)));
+        assert_eq!(call_link("call.whatsapp.com/voice/AbCd1234").map(|(_, video)| video), Some(false));
+        assert_eq!((call_link("https://call.whatsapp.com/other/AbCd1234"), call_link("https://call.whatsapp.com/video/")), (None, None));
+    }
+
     use super::*;
 
     fn found(text: &str) -> Vec<(&str, String)> {

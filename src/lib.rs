@@ -7,6 +7,7 @@ pub mod link;
 pub mod net;
 pub mod live_video;
 pub mod mark;
+pub mod spelling;
 pub mod sticker;
 pub mod store;
 pub mod text;

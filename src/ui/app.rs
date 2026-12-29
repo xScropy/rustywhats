@@ -1,7 +1,9 @@
 //! The main window. This thread only draws and handles input; the database
 //! runs elsewhere and answers with [`Event`]s.
 
+mod about;
 mod actions;
+mod beside;
 mod calling;
 mod cards;
 mod moments;
@@ -10,17 +12,26 @@ mod editing;
 mod finding;
 mod folders;
 mod groups;
+mod looks;
 mod menus;
+mod gathering;
+mod labelling;
 mod naming;
 mod outside;
+mod panes;
 mod pictures;
 mod present;
 mod profiles;
 mod recording;
+mod searching;
 mod selecting;
+mod sending;
 mod sharing;
 mod shelves;
 mod stickers;
+mod video_editing;
+mod transferring;
+mod viewing;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -47,20 +58,21 @@ pub(crate) use self::actions::shown_text;
 use self::stickers::Motion;
 use self::actions::{ATTACHED, Attachment, Draft, Modal, Next, PhotoDraft};
 use self::menus::{ChatMenu, Menu};
-use super::avatar;
 use super::calls::{self, CallsPage, LiveCall};
 use super::canvas::{Canvas, Rect, client_size};
 use super::clock;
-use super::composer::{CHAT_ABOVE, CHAT_BELOW, Composer};
+use super::composer::{BOX_MENU, CHAT_ABOVE, CHAT_BELOW, Composer, is_size_key};
 use super::conversation::{Conversation, Hit};
 use super::editor::Editor;
 use super::emoji::{self, EmojiPanel, Purpose};
+use super::details;
 use super::emoji_art::{self, Drawn};
-use super::filters::{self, Filter};
+use super::filters::Filter;
 use super::find::Find;
 use super::forward::{self, ForwardPage};
 use super::gallery::GalleryPage;
 use super::group::GroupPage;
+use super::group_about::AboutPage;
 use super::info::InfoPage;
 use super::images::{Decoder, Images, Key, Pixels, Prepared};
 use super::later::LaterPage;
@@ -69,26 +81,34 @@ use super::mention_list::MentionList;
 use super::menu::Look;
 use super::measure::{Report, private_memory};
 use super::player::VideoPlayer;
+use super::community::CommunityPage;
+use super::event::EventPage;
 use super::poll::PollPage;
+use crate::store::labels::{Label, QuickReply};
 use super::profile::ProfilePage;
 use super::rail;
 use super::settings::{self, Settings, SettingsPage};
 use super::sidebar::{Open, Row, Sidebar};
 use super::statuses::StatusPage;
 use super::text::{Style, TextEngine, icon};
+use super::toast::{Answer, Toasts};
 use super::theme::{Theme, color};
+use super::transfers::{Transfers, TransfersPage};
 use super::tray::{Icon, Tray, WM_TRAY};
-use super::voice::{self, Playback, Recorded};
+use super::video_editor::VideoEditor;
+use super::voice::{Playback, Recorded};
 use crate::audio::recorder::{Recorder, Recording};
-use crate::link::{Reply, Backend, Call, Card, Command, Connect, Photo, State, Update};
+use crate::link::{Reply, Backend, Call, Card, Command, Connect, Photo, State, Update, VideoLook};
 use crate::accounts::Accounts;
 use crate::store::chats::ChatChange;
+use crate::store::details::Details;
 use crate::store::news::News;
 use crate::store::people::Person;
 use crate::sticker;
 use crate::store::folders::{Folder, Reminder};
 use crate::store::groups::Group;
 use crate::store::receipts::Info;
+use crate::store::search::Wanted;
 use crate::store::shelves::Shelf;
 use crate::store::later::Later;
 use crate::store::statuses::{Audience, Author};
@@ -127,6 +147,8 @@ const ALERT_TIMER: usize = 10;
 const CALL_TIMER: usize = 11;
 const PASSING_TIMER: usize = 12;
 const TYPING_TIMER: usize = 13;
+const CLIP_TIMER: usize = 14;
+const WORDS_TIMER: usize = 15;
 /// How long the mouse rests on a message before reactions are offered.
 const REST: u32 = 260;
 const STRIP: f32 = 30.0;
@@ -198,12 +220,35 @@ enum Event {
     Image { key: Key, pixels: Option<Pixels> },
     OldPicture { jid: String },
     Attached(Attachment),
+    /// A GIF that does not move goes as a photo.
+    StillGif(PathBuf),
+    VideoPicture { path: PathBuf, picture: Option<crate::video::Frame> },
+    VideoMade { path: PathBuf, made: Option<video_editing::Made> },
+    ToListen { chat_id: i64, result: std::result::Result<Recording, String> },
+    PeopleToShare { chat_id: i64, people: Vec<Person> },
+    Share { chat_id: i64, people: Vec<Person> },
+    Misspelt { text: String, ranges: Vec<(i32, i32)> },
+    Located { chat_id: i64, latitude: f64, longitude: f64, metres: f64 },
     PhotoReady { chat_id: i64, photo: Photo, reply_to: Option<Reply> },
     RecorderReady(std::result::Result<Recorder, String>),
     Group { chat_id: i64, group: Group },
     /// Contacts who may be added to a group.
     NewMembers { chat_id: i64, people: Vec<Person> },
     Folders(Vec<Folder>),
+    Backgrounds(HashMap<i64, String>),
+    Extras(Box<labelling::Extras>),
+    PeopleForCall { people: Vec<Person>, with: forward::CallWith },
+    SaveFolder(String),
+    TransferNamed { message_id: i64, name: String, jid: String, chat: String, kind: Kind },
+    FileFound { file: PathBuf, select: bool },
+    PhotoBeside(Option<Box<Message>>),
+    PaneNewest { chat_id: i64, messages: Vec<Message>, more: bool },
+    PaneOlder { chat_id: i64, messages: Vec<Message>, has_older: bool },
+    Answered { chat_id: Option<i64>, answer: Answer },
+    PeopleForGroup(Vec<Person>),
+    GroupPicture { chat_id: i64, picture: Option<Prepared> },
+    Requests { chat_id: i64, people: Vec<Person> },
+    Details { chat_id: i64, details: Box<Details> },
     Reminded(Vec<Reminder>),
     EditorPhoto(Pixels),
     /// A photo was changed; nothing if that failed.
@@ -296,6 +341,8 @@ struct App {
     _icon: Option<Icon>,
     /// Windows sends this when the taskbar starts again.
     taskbar_created: u32,
+    /// Sent by the setup program.
+    quit_asked: u32,
     /// Messages waiting to be told about together.
     news: Vec<News>,
     /// The chat the last notice was about.
@@ -323,6 +370,49 @@ struct App {
     history: Option<u32>,
     active: bool,
     recorded: Recorded,
+    event: Option<EventPage>,
+    community: Option<CommunityPage>,
+    labels: Vec<Label>,
+    replies: Vec<QuickReply>,
+    /// The colours chats have of their own.
+    looks: HashMap<i64, u32>,
+    transfers: Transfers,
+    transfers_page: Option<TransfersPage>,
+    /// Where downloads go; empty for the usual place.
+    save_folder: String,
+    /// Other chats that are open, beside this one or alone.
+    panes: Vec<panes::Pane>,
+    /// Notices of Windows; without them those of the icon are used.
+    toasts: Option<Toasts>,
+    /// How the photo on the screen is looked at.
+    view: viewing::Looking,
+    /// One the arrows went to, on its way here.
+    photo_wanted: Option<i64>,
+    /// Where the sound being played comes from.
+    source: Option<viewing::Source>,
+    /// A video in a window of its own.
+    floating: Option<VideoPlayer>,
+    /// What a search is narrowed to, and by how many days.
+    wanted: Wanted,
+    wanted_days: i64,
+    narrowing: bool,
+    /// A folder being moved, and where it was taken hold of.
+    held_folder: Option<(i64, f32)>,
+    /// The edge of a column being moved.
+    edge: Option<looks::Edge>,
+    /// Pictures behind the messages, by chat; 0 for all.
+    backgrounds: HashMap<i64, String>,
+    /// Whether the end of the recording is being moved, or its start.
+    trimming: Option<bool>,
+    video_editor: Option<VideoEditor>,
+    /// A picture of the video being changed is being read, of this moment.
+    looking: bool,
+    looked_at: f64,
+    /// Waiting for a picture of the screen: the clipboard before, and how
+    /// often it will still be looked at.
+    clip: Option<(u32, u32)>,
+    /// Where the words in the box look wrong.
+    misspelt: Vec<(i32, i32)>,
     playback: Option<Playback>,
     /// A voice note to play once its file has arrived.
     play_next: Option<i64>,
@@ -336,6 +426,8 @@ struct App {
     hd: bool,
     /// What was written and not sent, with the people named in it.
     group: Option<GroupPage>,
+    /// Over the group's page.
+    about: Option<AboutPage>,
     editor: Option<Editor>,
     /// Photos being changed now, and whether to send once they are done.
     changing: usize,
@@ -354,6 +446,12 @@ struct App {
     /// Of voice notes, in percent.
     speed: u32,
     filter: Filter,
+    rail_scroll: f32,
+    /// Whether the message box holds no more than that.
+    one_line: bool,
+    /// About the chat with this id.
+    details: Option<(i64, Box<Details>)>,
+    details_scroll: f32,
     /// Whether someone is online, and when they last were.
     presence: HashMap<String, (bool, i64)>,
     /// Who writes in which chat.
@@ -403,6 +501,10 @@ struct Areas {
     header: Rect,
     messages: Rect,
     composer: Rect,
+    /// Beside the chat; without width while it is not shown.
+    details: Rect,
+    /// Over the messages, for a sound from another chat.
+    player: Rect,
 }
 
 pub fn run(store: Store, mut options: Options) -> Result<End> {
@@ -452,7 +554,9 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
         if let Some(icon) = &icon {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0.0 as isize)));
         }
+        let options_tray = options.tray;
         let tray = if options.tray { Tray::new(hwnd, side(SM_CXSMICON)) } else { None };
+        let toasts = if options_tray { Toasts::new() } else { None };
         let mut app = App {
             hwnd,
             dirty: Cell::new(Dirty::All),
@@ -488,6 +592,7 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
             tray,
             _icon: icon,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            quit_asked: RegisterWindowMessageW(w!("RustyWhatsQuit")),
             news: Vec::new(),
             alert_chat: None,
             alert_at: None,
@@ -508,6 +613,32 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
             history: None,
             active: false,
             recorded: Recorded::Idle,
+            event: None,
+            community: None,
+            labels: Vec::new(),
+            replies: Vec::new(),
+            looks: HashMap::new(),
+            transfers: Transfers::default(),
+            transfers_page: None,
+            save_folder: String::new(),
+            panes: Vec::new(),
+            toasts,
+            view: Default::default(),
+            photo_wanted: None,
+            source: None,
+            floating: None,
+            wanted: Wanted::default(),
+            wanted_days: 0,
+            narrowing: false,
+            held_folder: None,
+            edge: None,
+            backgrounds: HashMap::new(),
+            trimming: None,
+            video_editor: None,
+            looking: false,
+            looked_at: 0.0,
+            clip: None,
+            misspelt: Vec::new(),
             playback: None,
             play_next: None,
             has_text: false,
@@ -517,6 +648,7 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
             more: Vec::new(),
             hd: false,
             group: None,
+            about: None,
             editor: None,
             changing: 0,
             send_changed: false,
@@ -528,6 +660,10 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
             marking: false,
             speed: 100,
             filter: Filter::All,
+            rail_scroll: 0.0,
+            one_line: true,
+            details: None,
+            details_scroll: 0.0,
             presence: HashMap::new(),
             writers: HashMap::new(),
             told: None,
@@ -570,7 +706,7 @@ pub fn run(store: Store, mut options: Options) -> Result<End> {
             Some(RECT { left, top, right, bottom }) => {
                 SetWindowPos(hwnd, None, left, top, right - left, bottom - top, SWP_NOZORDER)?;
             }
-            None => SetWindowPos(hwnd, None, 0, 0, scale(1080), scale(720), SWP_NOMOVE | SWP_NOZORDER)?,
+            None => SetWindowPos(hwnd, None, 0, 0, scale(1200), scale(760), SWP_NOMOVE | SWP_NOZORDER)?,
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
 
@@ -619,6 +755,9 @@ impl App {
             send_own(store, &notifier);
             notifier.finish(store.folders().map(Event::Folders));
             notifier.finish(Settings::load(store).map(Event::Settings));
+            notifier.finish(store.backgrounds().map(Event::Backgrounds));
+            notifier.finish(labelling::read(store));
+            notifier.finish(store.setting(crate::link::SAVE_FOLDER).map(|folder| Event::SaveFolder(folder.unwrap_or_default())));
             notifier.finish(store.statuses(clock::now()).map(Event::Statuses));
         });
     }
@@ -630,13 +769,26 @@ impl App {
         }
         let (width, height) = (client.right as f32 * 96.0 / self.dpi, client.bottom as f32 * 96.0 / self.dpi);
         let left = rail::WIDTH;
-        let side = ((width - left) * 0.32).clamp(230.0, 340.0).floor();
+        let usual = ((width - left) * 0.32).clamp(230.0, 340.0).floor();
+        // However wide it was made, the chat keeps some room.
+        let side = self.settings.side.unwrap_or(usual).min((width - left - 320.0).max(looks::SIDE.0));
         let main = (width - left - side).max(1.0);
+        let is_open = self.conversation.chat_id.is_some() && self.link_panel.is_none() && self.viewer.is_none() && !self.has_page();
+        let beside = is_open && self.settings.is_on(settings::Switch::Details) && main >= beside::ROOM;
+        let beside = match beside {
+            _ if is_open && self.has_side_pane() && main >= panes::ROOM => (main / 2.0).floor(),
+            true => self.settings.beside.unwrap_or(details::WIDTH).min(main - 380.0),
+            false => 0.0,
+        };
+        let main = main - beside;
         let right = left + side;
         let composer = if self.has_bar() { COMPOSER + BAR } else { COMPOSER };
-        let filters = filters::height(side, self.has_archive(), &self.folders);
+        // A line to say what is being written over the list.
+        let filters = if self.naming.is_some() { 30.0 } else if self.narrows() { searching::ROW } else { 0.0 };
         let list = HEADER + filters;
-        let pinned = if self.pins.is_empty() { 0.0 } else { finding::PINNED };
+        let pins = if self.pins.is_empty() { 0.0 } else { finding::PINNED };
+        let player = if self.plays_elsewhere() { viewing::STRIP } else { 0.0 };
+        let pinned = pins + player;
         Areas {
             rail: Rect { x: 0.0, y: 0.0, width: left, height },
             search: Rect { x: left, y: 0.0, width: side, height: HEADER },
@@ -645,6 +797,8 @@ impl App {
             header: Rect { x: right, y: 0.0, width: main, height: HEADER },
             messages: Rect { x: right, y: HEADER + pinned, width: main, height: (height - HEADER - pinned - composer).max(0.0) },
             composer: Rect { x: right, y: height - composer, width: main, height: composer },
+            player: Rect { x: right, y: HEADER + pins, width: main, height: player },
+            details: Rect { x: right + main, y: 0.0, width: beside, height },
         }
     }
 
@@ -671,7 +825,7 @@ impl App {
         }
     }
 
-    fn apply_theme(&self) {
+    fn apply_theme(&mut self) {
         let dark = windows::core::BOOL::from(self.theme.dark);
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -681,7 +835,10 @@ impl App {
                 size_of_val(&dark) as u32,
             );
         }
-        self.composer.set_colors(self.theme.ink, self.theme.field);
+        self.composer.set_colors(self.theme.ink, self.theme.panel);
+        self.composer.set_cue("Write a message…", self.theme.muted);
+        self.search.set_cue("Search", self.theme.muted);
+        self.color_panes();
         self.search.set_colors(self.theme.ink, self.theme.field);
         self.field.set_colors(self.theme.ink, self.theme.page);
     }
@@ -694,12 +851,16 @@ impl App {
             || self.video.is_some()
             || self.gallery.is_some()
             || self.settings_page.is_some()
+            || self.transfers_page.is_some()
             || self.statuses_page.is_some()
             || self.later.is_some()
             || self.calls_page.is_some()
             || self.group.is_some()
             || self.editor.is_some()
+            || self.video_editor.is_some()
             || self.poll.is_some()
+            || self.event.is_some()
+            || self.community.is_some()
             || self.call_page
     }
 
@@ -715,13 +876,16 @@ impl App {
             let _ = ShowWindow(hwnd, if show { SW_SHOWNA } else { SW_HIDE });
         };
         let search = inset(search_box(areas.search), 10.0, 7.0);
-        place(self.search.hwnd, Rect { x: search.x + 24.0, width: search.width - 24.0, ..search }, self.naming.is_none());
+        place(self.search.hwnd, Rect { x: search.x + 24.0, width: search.width - 54.0, ..search }, self.naming.is_none());
         let writing = self.conversation.chat_id.is_some()
             && self.link_panel.is_none()
             && self.viewer.is_none()
             && !self.has_page()
             && self.recorded.is_idle();
-        place(self.composer.hwnd, inset(composer_box(areas.composer), 12.0, 7.0), writing);
+        // One line stands in the middle, beside the buttons; more fill the box.
+        let line = self.settings.words * 1.4 + 4.0;
+        let margin = if self.one_line { ((COMPOSER - 18.0 - line) / 2.0).clamp(2.0, 16.0) } else { 7.0 };
+        place(self.composer.hwnd, inset(composer_box(areas.composer), 6.0, margin), writing);
         if let Some(video) = &self.video {
             video.place(main_area(areas), self.dpi / 96.0);
         }
@@ -735,15 +899,18 @@ impl App {
                 _ if self.is_finding() => Some(Find::field_area(areas.header)),
                 _ if let Some(editor) = &self.editor => editor.field_area(main_area(areas)),
                 _ if let Some(page) = &self.poll => Some(page.field_area(main_area(areas))),
+                _ if let Some(page) = &self.event => Some(page.field_area(main_area(areas))),
+                _ if let Some(page) = &self.about => page.field_area(main_area(areas)),
                 _ if self.group.as_ref().is_some_and(|page| page.naming) => Some(GroupPage::field_area(main_area(areas))),
                 Some(page) => page.field_area(&self.statuses, main_area(areas)),
                 None => edited,
             },
         };
         place(self.field.hwnd, field.unwrap_or_default(), field.is_some());
+        self.place_panes();
         // The box takes the colour of what is behind it.
         let (ink, ground) = match (&self.forward, &self.statuses_page) {
-            _ if self.naming.is_some() || self.is_finding() || self.editor.is_some() || self.poll.is_some() || self.group.is_some() => (self.theme.ink, self.theme.field),
+            _ if self.naming.is_some() || self.is_finding() || self.editor.is_some() || self.poll.is_some() || self.event.is_some() || self.group.is_some() => (self.theme.ink, self.theme.field),
             (Some(_), _) => (self.theme.ink, self.theme.field),
             (None, Some(page)) => page.field_colors(&self.theme),
             (None, None) => (self.theme.ink, self.theme.panel),
@@ -807,20 +974,23 @@ impl App {
         let theme = self.theme;
         let side = Rect { height: areas.list.bottom(), ..areas.search };
         canvas.fill(side, theme.panel)?;
-        let unread = self.chats.iter().filter(|chat| chat.unread > 0 && !chat.archived).count();
-        let own = self.own.as_ref();
-        let new_statuses = self.statuses.iter().any(|author| author.has_new() && !author.muted);
-        rail::paint(canvas, &self.engine, &self.images, &theme, areas.rail, self.place(), unread, new_statuses, own)?;
+        self.rail_scroll = self.shown_rail().limit(self.rail_scroll, areas.rail);
+        self.shown_rail().paint(canvas, &self.engine, &theme, areas.rail)?;
         canvas.fill_rounded(search_box(areas.search), 12.0, theme.field)?;
         let muted = canvas.brush(theme.muted)?;
         let glass = self.engine.label(icon::SEARCH, Style::Icon, 30.0)?;
         let search = search_box(areas.search);
         glass.draw(&canvas.target, search.x + 11.0, search.y + 10.0, &muted);
-        if self.naming.is_some() {
-            let hint = self.engine.label("Write the folder's name, then press Enter", Style::Small, areas.filters.width - 28.0)?;
+        if let Some(naming) = &self.naming {
+            let hint = self.engine.label(naming.hint(), Style::Small, areas.filters.width - 28.0)?;
             hint.draw(&canvas.target, areas.filters.x + 16.0, areas.filters.y + 8.0, &canvas.brush(theme.accent)?);
-        } else {
-            filters::paint(canvas, &self.engine, &theme, areas.filters, self.filter, self.has_archive(), &self.folders)?;
+        } else if self.narrows() {
+            self.paint_narrowing(canvas, areas.filters)?;
+        }
+        if self.naming.is_none() {
+            let button = narrow_button(areas.search);
+            let tone = if self.narrows() { canvas.brush(theme.accent)? } else { muted.clone() };
+            self.engine.label(icon::NARROW, Style::Icon, 30.0)?.draw(&canvas.target, button.x + 9.0, button.y + 10.0, &tone);
         }
         self.sidebar.paint(canvas, &self.engine, &self.images, &theme, areas.list, self.conversation.chat_id)?;
         if self.query.is_empty() && self.sidebar.is_empty() && self.report.ready.is_some() {
@@ -836,6 +1006,11 @@ impl App {
             self.engine
                 .label(&status, Style::Small, strip.width - 28.0)?
                 .draw(&canvas.target, strip.x + 14.0, strip.y + 7.0, &canvas.brush(theme.ink)?);
+        }
+        if let Some(page) = &self.transfers_page {
+            let main = main_area(areas);
+            page.paint(&self.transfers, &self.save_folder_shown(), !self.save_folder.is_empty(), canvas, &self.engine, &theme, main)?;
+            return self.paint_notice(canvas, main);
         }
         if let Some(page) = &self.settings_page {
             let shown = self.shown_settings();
@@ -882,7 +1057,23 @@ impl App {
         if let Some(editor) = &self.editor {
             return editor.paint(canvas, &self.engine, &theme, main_area(areas));
         }
+        if let Some(editor) = &self.video_editor {
+            editor.paint(canvas, &self.engine, &theme, main_area(areas))?;
+            return self.paint_notice(canvas, main_area(areas));
+        }
+        if let Some(page) = &self.about {
+            page.paint(canvas, &self.engine, &self.images, &theme, main_area(areas))?;
+            return self.paint_notice(canvas, main_area(areas));
+        }
         if let Some(page) = &self.group {
+            page.paint(canvas, &self.engine, &self.images, &theme, main_area(areas))?;
+            return self.paint_notice(canvas, main_area(areas));
+        }
+        if let Some(page) = &self.event {
+            page.paint(canvas, &self.engine, &theme, main_area(areas), clock::now())?;
+            return self.paint_notice(canvas, main_area(areas));
+        }
+        if let Some(page) = &self.community {
             page.paint(canvas, &self.engine, &self.images, &theme, main_area(areas))?;
             return self.paint_notice(canvas, main_area(areas));
         }
@@ -894,7 +1085,7 @@ impl App {
             return page.paint(canvas, &self.engine, &self.images, &theme, main_area(areas));
         }
         let title = match self.conversation.chat_id {
-            Some(id) => self.chats.iter().find(|chat| chat.id == id),
+            Some(id) => self.chats.iter().find(|chat| chat.id == id).cloned(),
             None => None,
         };
         let Some(open) = title else {
@@ -907,6 +1098,12 @@ impl App {
         canvas.fill(areas.header, theme.panel)?;
         canvas.fill(Rect { y: HEADER - 1.0, height: 1.0, ..areas.header }, theme.line)?;
         self.paint_pinned(canvas, areas)?;
+        if self.has_side_pane() {
+            self.paint_side_pane(canvas, areas.details)?;
+        } else {
+            self.paint_details(canvas, areas)?;
+        }
+        self.paint_player(canvas, areas.player)?;
         if self.is_choosing() {
             self.paint_choosing(canvas, areas.header)?;
             self.paint_composer(canvas, areas)?;
@@ -917,19 +1114,23 @@ impl App {
             self.paint_composer(canvas, areas)?;
             return self.paint_messages(canvas, areas);
         }
-        let glass = find_button(areas.header, open.is_group || self.backend.is_none());
+        let glass = find_button(areas.header, self.backend.is_none());
         self.engine.label(icon::SEARCH, Style::Icon, 30.0)?.draw(&canvas.target, glass.x + 11.0, glass.y + 12.0, &muted);
-        let face = Rect { x: areas.header.x + 20.0, y: 12.0, width: 40.0, height: 40.0 };
-        avatar::paint(canvas, &self.engine, &self.images, &open.jid, &open.name, face)?;
-        if !open.is_group && self.backend.is_some() {
+        for (button, symbol) in [(column_button(areas.header), icon::COLUMN), (more_button(areas.header), icon::MORE)] {
+            let is_on = symbol == icon::COLUMN && areas.details.width > 0.0;
+            let symbol = self.engine.label(symbol, Style::Icon, 30.0)?;
+            let tone = if is_on { canvas.brush(theme.accent)? } else { muted.clone() };
+            symbol.draw(&canvas.target, button.x + (button.width - symbol.width) / 2.0, button.y + 12.0, &tone);
+        }
+        if self.backend.is_some() {
             for (video, symbol) in [(false, icon::PHONE), (true, icon::VIDEO)] {
                 let button = call_button(areas.header, video);
                 let symbol = self.engine.label(symbol, Style::Icon, 30.0)?;
                 symbol.draw(&canvas.target, button.x + (button.width - symbol.width) / 2.0, button.y + 12.0, &muted);
             }
         }
-        let (below, is_live) = self.header_line(open);
-        let (x, room) = (face.x + face.width + 12.0, areas.header.width - 240.0);
+        let (below, is_live) = self.header_line(&open);
+        let (x, room) = (areas.header.x + 18.0, (areas.header.width - 256.0).max(40.0));
         let name = self.engine.label(&open.name, Style::Strong, room)?;
         name.draw(&canvas.target, x, if below.is_empty() { 21.0 } else { 12.0 }, &canvas.brush(theme.ink)?);
         if !below.is_empty() {
@@ -953,10 +1154,10 @@ impl App {
         if self.conversation.chat_id.is_none() || self.link_panel.is_some() || self.viewer.is_some() || self.has_page() {
             return Ok(());
         }
-        canvas.fill(areas.composer, theme.page)?;
+        canvas.fill(areas.composer, theme.panel)?;
+        canvas.fill(Rect { height: 1.0, ..areas.composer }, theme.line)?;
         let place = composer_box(areas.composer);
-        canvas.fill_rounded(place, 14.0, theme.field)?;
-        self.recorded.paint(canvas, &self.engine, &theme, place)?;
+        self.recorded.paint(canvas, &self.engine, &theme, place, self.review())?;
         if self.recorded.is_idle() {
             let muted = canvas.brush(theme.muted)?;
             let ready = [
@@ -973,14 +1174,14 @@ impl App {
         }
         let symbol = match &self.recorded {
             Recorded::Idle if !self.has_text && self.attachment.is_none() => icon::MICROPHONE,
-            Recorded::Idle | Recorded::Active { .. } => icon::SEND,
+            Recorded::Idle | Recorded::Active { .. } | Recorded::Ready { .. } => icon::SEND,
             Recorded::Starting { .. } | Recorded::Saving => return Ok(()),
         };
         let button = composer_button(areas.composer);
-        canvas.fill_rounded(button, 15.0, theme.accent)?;
+        let tone = if symbol == icon::SEND { theme.accent } else { theme.muted };
         let symbol = self.engine.label(symbol, Style::Icon, 30.0)?;
         let x = button.x + (button.width - symbol.width) / 2.0;
-        symbol.draw(&canvas.target, x, button.y + 13.0, &canvas.brush(theme.on_accent)?);
+        symbol.draw(&canvas.target, x, button.y + 13.0, &canvas.brush(tone)?);
         Ok(())
     }
 
@@ -1018,6 +1219,8 @@ impl App {
             (_, Some(Attachment::Sticker { .. })) => ("New sticker", "Press send, or close to throw it away"),
             (Draft::Reply { name, text, .. }, _) => (name.as_str(), text.as_str()),
             (Draft::Edit { .. }, _) => ("Editing your message", "Press Enter to save, or Esc to stop"),
+            (Draft::New, Some(Attachment::Video(video))) if video.look == VideoLook::Gif => ("GIF", "Add a caption if you like, then send"),
+            (Draft::New, Some(Attachment::Video(video))) if video.look == VideoLook::Round => ("Round video", "Press send, or Edit to change it"),
             (Draft::New, Some(Attachment::Video(_))) => ("Video", "Add a caption if you like, then send"),
             (Draft::New, None) => match &self.card {
                 Some(card) => (card.title.as_str(), card.detail.as_str()),
@@ -1032,12 +1235,14 @@ impl App {
             many.as_str()
         };
         let mut room = place.x + place.width - 50.0 - x;
-        if self.has_photo() {
+        if !self.changeable().is_empty() {
             let hd = bar_hd(area);
-            canvas.fill_rounded(hd, 9.0, if self.hd { theme.accent } else { theme.selected })?;
-            let label = self.engine.label("HD", Style::Small, hd.width)?;
-            let tone = canvas.brush(if self.hd { theme.on_accent } else { theme.ink })?;
-            label.draw(&canvas.target, hd.x + (hd.width - label.width) / 2.0, hd.y + 5.0, &tone);
+            if self.has_photo() {
+                canvas.fill_rounded(hd, 9.0, if self.hd { theme.accent } else { theme.selected })?;
+                let label = self.engine.label("HD", Style::Small, hd.width)?;
+                let tone = canvas.brush(if self.hd { theme.on_accent } else { theme.ink })?;
+                label.draw(&canvas.target, hd.x + (hd.width - label.width) / 2.0, hd.y + 5.0, &tone);
+            }
             let edit = bar_edit(area);
             canvas.fill_rounded(edit, 9.0, theme.selected)?;
             let label = self.engine.label("Edit", Style::Small, edit.width)?;
@@ -1054,41 +1259,18 @@ impl App {
         Ok(())
     }
 
-    fn paint_viewer(&self, canvas: &Canvas, area: Rect, file: &str) -> Result<()> {
-        canvas.fill(area, 0x0B0F15)?;
-        let light = canvas.brush(0xE8ECF2)?;
-        let Some(photo) = self.images.get(&Key::Large(file.to_owned())) else {
-            let label = self.engine.label("Opening…", Style::Body, 200.0)?;
-            label.draw(&canvas.target, area.x + (area.width - label.width) / 2.0, area.height / 2.0, &light);
-            return Ok(());
-        };
-        let room = Rect { x: area.x + 24.0, y: area.y + 48.0, width: area.width - 48.0, height: area.height - 72.0 };
-        let scale = (room.width / photo.width as f32).min(room.height / photo.height as f32).min(1.0);
-        let (width, height) = (photo.width as f32 * scale, photo.height as f32 * scale);
-        let place = Rect {
-            x: room.x + (room.width - width) / 2.0,
-            y: room.y + (room.height - height) / 2.0,
-            width,
-            height,
-        };
-        canvas.picture(place, 0.0, photo)?;
-        let close = self.engine.label(icon::CLOSE, Style::Icon, 30.0)?;
-        close.draw(&canvas.target, area.x + area.width - 38.0, area.y + 16.0, &light);
-        Ok(())
-    }
-
     fn paint_messages(&mut self, canvas: &Canvas, areas: Areas) -> Result<()> {
         if self.link_panel.is_some() || self.viewer.is_some() || self.has_page() {
             return Ok(());
         }
-        let theme = self.theme;
-        canvas.fill(areas.messages, theme.page)?;
+        let theme = self.theme_of(self.conversation.chat_id);
+        self.paint_background(canvas, areas.messages)?;
         let playing = self.playback.as_ref().map(Playback::view);
         self.conversation.paint(canvas, &self.engine, &self.images, &theme, areas.messages, playing)?;
         if !self.conversation.at_end() && !self.conversation.loading {
             let place = newest_button(areas.messages);
-            canvas.fill_rounded(Rect { x: place.x - 1.0, y: place.y - 1.0, width: 42.0, height: 42.0 }, 14.0, theme.line)?;
-            canvas.fill_rounded(place, 13.0, theme.panel)?;
+            canvas.fill_rounded(Rect { x: place.x - 1.0, y: place.y - 1.0, width: 42.0, height: 42.0 }, 21.0, theme.line)?;
+            canvas.fill_rounded(place, 20.0, theme.panel)?;
             let symbol = self.engine.label(icon::DOWN, Style::Icon, 30.0)?;
             symbol.draw(&canvas.target, place.x + (40.0 - symbol.width) / 2.0, place.y + 12.0, &canvas.brush(theme.accent)?);
         }
@@ -1186,6 +1368,12 @@ impl App {
             Update::Notice(text) => self.notice = Some(text),
             Update::News(news) => self.news_arrived(news),
             Update::Call(news) => self.call_changed(news),
+            Update::Crowd(crowd) => self.crowd_changed(crowd),
+            Update::CallLink(address) => self.call_link_made(&address),
+            Update::CallInvite(invite) => {
+                self.notice = None;
+                self.ask(Modal::ConfirmJoinCall(invite));
+            }
             Update::Pictures(pictures) => self.pictures_changed(pictures),
             // Handled where events are read, to draw only what they change.
             Update::Picture { .. } => {}
@@ -1204,6 +1392,28 @@ impl App {
                 });
             }
             Update::Preview { address, card } => self.page_read(address, card),
+            Update::Joined { jid } => {
+                self.notice = None;
+                let notifier = self.notifier.clone();
+                self.worker.run(move |store| {
+                    if let Ok(Some(chat_id)) = store.chat_id(&jid) {
+                        notifier.finish(store.chats().map(Event::Chats));
+                        notifier.send(Event::OpenChat { chat_id });
+                    }
+                });
+            }
+            Update::Invite(invite) => self.invite_arrived(invite),
+            Update::Requests { chat_id, people } => {
+                let notifier = self.notifier.clone();
+                self.worker.run(move |store| {
+                    let people = people.iter().map(|jid| store.person(jid)).collect::<store::Result<_>>();
+                    notifier.finish(people.map(|people| Event::Requests { chat_id, people }));
+                });
+            }
+            Update::Settings => self.load_settings(),
+            Update::Communities(all) => self.communities_arrived(all),
+            Update::Moved { message_id, up, done, total } => self.transfer_moved(message_id, up, done, total),
+            Update::MoveEnded { message_id, problem } => self.transfer_ended(message_id, problem),
             Update::Found { jid } => {
                 self.notice = None;
                 self.open_person(jid);
@@ -1229,6 +1439,7 @@ impl App {
                     come.for_each(|sticker| sticker.file = Some(path.to_string_lossy().into_owned()));
                 }
                 self.file_arrived(message_id, path.clone());
+                self.wanted_photo_came(message_id, path.to_string_lossy().into_owned());
                 if self.play_next == Some(message_id) {
                     self.play_next = None;
                     self.play(message_id, path);
@@ -1245,11 +1456,13 @@ impl App {
 
     fn reload(&mut self) {
         self.reload_pending = false;
+        labelling::load(&self.worker, self.notifier.clone());
         if let Some(chat_id) = self.conversation.chat_id.filter(|_| self.members.is_empty()) {
             self.load_members(chat_id);
         }
         self.refresh_info();
         self.load_pins();
+        self.load_details();
         self.load_group();
         self.load_statuses();
         if self.later.is_some() {
@@ -1272,6 +1485,7 @@ impl App {
                 }));
             }
         });
+        self.load_panes();
         self.mark_read();
     }
 
@@ -1281,6 +1495,11 @@ impl App {
         if !self.active || !self.conversation.at_end() {
             return;
         }
+        self.take_unread(chat_id);
+    }
+
+    /// Marks a chat read and tells those who wrote.
+    fn take_unread(&self, chat_id: i64) {
         let notifier = self.notifier.clone();
         self.worker.run(move |store| {
             let mut take = || {
@@ -1322,6 +1541,7 @@ impl App {
             {
                 self.voice_reply = self.take_reply();
             }
+            self.keep_place();
             self.find = None;
             self.pins.clear();
             self.pin_at = 0;
@@ -1330,12 +1550,11 @@ impl App {
         let is_group = self.chats.iter().any(|chat| chat.id == chat_id && chat.is_group);
         self.conversation.open(chat_id, is_group);
         self.members.clear();
+        if is_other {
+            self.details_scroll = 0.0;
+        }
         self.close_mentions();
         self.watch_open();
-        if is_group {
-            self.load_members(chat_id);
-            self.tell(Command::Members { chat_id });
-        }
         // A reply or photo belongs to the chat it was started in.
         if is_other && self.has_bar() {
             self.draft = Draft::New;
@@ -1349,7 +1568,17 @@ impl App {
         self.emoji = None;
         self.place_boxes();
         // The messages first: they are what is waited for.
-        self.load_at(chat_id, at);
+        match at {
+            None if is_other => self.load_where_left(chat_id),
+            at => self.load_at(chat_id, at),
+        }
+        if is_other {
+            self.load_details();
+        }
+        if is_group {
+            self.load_members(chat_id);
+            self.tell(Command::Members { chat_id });
+        }
         self.load_pins();
     }
 
@@ -1360,9 +1589,22 @@ impl App {
         }
     }
 
+    /// Goes on reading where that was left, unless something new came.
+    fn load_where_left(&self, chat_id: i64) {
+        let unread = self.chats.iter().any(|chat| chat.id == chat_id && chat.unread > 0);
+        self.load_from(chat_id, move |store| if unread { None } else { store.reading_place(chat_id).ok().flatten() });
+    }
+
     fn load_at(&self, chat_id: i64, at: Option<Cursor>) {
+        self.load_from(chat_id, move |_| at);
+    }
+
+    /// Finds the place and reads what is around it in one go: a second trip
+    /// to the store would be felt.
+    fn load_from(&self, chat_id: i64, place: impl FnOnce(&Store) -> Option<Cursor> + Send + 'static) {
         let notifier = self.notifier.clone();
         self.worker.run(move |store| {
+            let at = place(store);
             let load = |store: &mut Store| {
                 let mut messages;
                 let mut newer = Vec::new();
@@ -1464,15 +1706,17 @@ impl App {
     fn run_search(&mut self) -> Result<()> {
         self.query = self.search.text()?.trim().to_owned();
         self.query_serial += 1;
-        if self.query.is_empty() {
+        self.place_boxes();
+        if self.query.is_empty() && self.wanted.is_any() {
             self.show_chats(false);
             return Ok(());
         }
-        let (notifier, query, serial) = (self.notifier.clone(), self.query.clone(), self.query_serial);
+        let (notifier, query, serial, wanted) = (self.notifier.clone(), self.query.clone(), self.query_serial, self.wanted.clone());
         self.worker.run(move |store| {
             let search = |store: &mut Store| {
-                let people = store.find_people(&query, 30)?;
-                Ok(Event::Matches { serial, messages: store.search(&query, MATCHES)?, people })
+                // Narrowed, only messages are looked for.
+                let people = if wanted.is_any() { store.find_people(&query, 30)? } else { Vec::new() };
+                Ok(Event::Matches { serial, messages: store.search_for(&query, &wanted, MATCHES)?, people })
             };
             notifier.finish(search(store));
         });
@@ -1510,7 +1754,8 @@ impl App {
 
     fn show_matches(&mut self, messages: &[Message], people: &[Person]) {
         let wanted = normalize_for_search(&self.query);
-        let named = self.chats.iter().filter(|chat| normalize_for_search(&chat.name).contains(&wanted));
+        let narrowed = !self.wanted.is_any();
+        let named = self.chats.iter().filter(|chat| !narrowed && normalize_for_search(&chat.name).contains(&wanted));
         let mut rows: Vec<Row> = named.map(|chat| Row::from_chat(chat, None)).collect();
         // People without a chat yet, then an offer to look further.
         let known = |person: &&Person| !self.chats.iter().any(|chat| chat.jid == person.jid);
@@ -1529,8 +1774,8 @@ impl App {
         let (mut others, mut pictures) = (false, false);
         while let Ok(event) = self.events.try_recv() {
             let event = match event {
-                Event::Update(Update::Picture { mine, picture }) => {
-                    pictures |= self.picture_arrived(mine, picture);
+                Event::Update(Update::Picture { mine, from, picture }) => {
+                    pictures |= self.picture_arrived(mine, from, picture);
                     continue;
                 }
                 event => event,
@@ -1541,6 +1786,11 @@ impl App {
                 Event::Chats(chats) => {
                     self.chats = chats;
                     self.count_unread();
+                    // The open one may have been deleted.
+                    if open.is_some_and(|open| !self.chats.iter().any(|chat| chat.id == open)) {
+                        self.conversation.chat_id = None;
+                        self.place_boxes();
+                    }
                     if self.report.ready.is_none() {
                         self.notice = None;
                     }
@@ -1617,8 +1867,12 @@ impl App {
                 Event::CardReady { address, card } => self.card_ready(address, card),
                 Event::Frames { file, frames, in_tray } => self.frames_read(file, frames, in_tray),
                 Event::EmojiArt(drawn) => {
+                    // Some may still come in a size used before.
+                    let fits = drawn.first().is_some_and(|(_, data)| emoji_art::fits(data, self.dpi));
                     let images = &mut self.images;
-                    self.conversation.art.add(drawn, || images.new_id());
+                    if fits {
+                        self.conversation.art.add(drawn, || images.new_id());
+                    }
                 }
                 Event::FavoriteEmoji(used) => {
                     self.conversation.quick = emoji::quick(used.clone());
@@ -1638,10 +1892,35 @@ impl App {
                 Event::Update(update) => self.receive_update(update),
                 Event::Image { key, pixels } => self.images.insert(key, pixels),
                 Event::Attached(photo) => self.attached(photo),
+                Event::StillGif(path) => self.prepare_file(path, false),
+                Event::VideoPicture { path, picture } => self.video_picture(&path, picture),
+                Event::VideoMade { path, made } => self.video_made(&path, made)?,
+                Event::ToListen { chat_id, result } => self.ready_to_listen(chat_id, result),
+                Event::PeopleToShare { chat_id, people } => self.people_to_share(chat_id, people)?,
+                Event::Share { chat_id, people } => self.send_cards(chat_id, &people),
+                Event::Misspelt { text, ranges } => {
+                    self.words_checked(&text, &ranges);
+                    others = already;
+                }
+                Event::Located { chat_id, latitude, longitude, metres } => self.located(chat_id, latitude, longitude, metres),
                 Event::PhotoReady { chat_id, photo, reply_to } => self.photo_ready(chat_id, photo, reply_to),
                 Event::OldPicture { jid } => self.tell(Command::Picture { jid }),
                 Event::RecorderReady(result) => self.recorder_ready(result),
                 Event::Recorded { chat_id, reply_to, result } => self.recording_saved(chat_id, reply_to, result)?,
+                Event::Details { chat_id, details } if open == Some(chat_id) => self.details = Some((chat_id, details)),
+                Event::PeopleForGroup(people) => self.people_for_group(people)?,
+                Event::GroupPicture { chat_id, picture } => self.group_picture_ready(chat_id, picture),
+                Event::Requests { chat_id, people } => self.requests_arrived(chat_id, people),
+                Event::PaneNewest { chat_id, messages, more } => self.pane_newest(chat_id, messages, more)?,
+                Event::PaneOlder { chat_id, messages, has_older } => self.pane_older(chat_id, messages, has_older),
+                Event::Answered { chat_id, answer } => self.notice_answered(chat_id, answer),
+                Event::PhotoBeside(photo) => self.photo_beside(photo),
+                Event::SaveFolder(folder) => self.save_folder = folder,
+                Event::TransferNamed { message_id, name, jid, chat, kind } => self.transfer_named(message_id, name, &jid, chat, kind),
+                Event::FileFound { file, select } => self.file_found(&file, select),
+                Event::PeopleForCall { people, with } => self.people_for_call(people, with)?,
+                Event::Extras(extras) => self.extras_loaded(*extras),
+                Event::Backgrounds(all) => self.backgrounds = all,
                 Event::Folders(folders) => self.folders_loaded(folders),
                 Event::Reminded(due) => self.reminded(due),
                 Event::EditorPhoto(picture) => {
@@ -1669,6 +1948,7 @@ impl App {
             }
         }
         if others {
+            self.redraw_panes();
             self.redraw();
         } else if pictures {
             self.redraw_part(Dirty::Call);
@@ -1678,12 +1958,21 @@ impl App {
 
     fn click(&mut self, x: f32, y: f32) -> Result<()> {
         let areas = self.areas();
-        if let Some(place) = rail::hit(x, y, areas.rail) {
-            self.press_rail(place);
+        if let Some(press) = self.shown_rail().hit(x, y, areas.rail) {
+            return self.press_rail(press, y);
+        }
+        if self.take_edge(x) {
+            return Ok(());
+        }
+        if narrow_button(areas.search).contains(x, y) && self.naming.is_none() {
+            return self.press_narrow();
+        }
+        if self.narrows() && areas.filters.contains(x, y) {
+            self.click_narrowing(x, y, areas.filters);
             return Ok(());
         }
         if self.viewer.is_some() && !areas.list.contains(x, y) {
-            self.close_viewer();
+            self.click_viewer(x, y, main_area(areas));
             return Ok(());
         }
         let main = main_area(areas);
@@ -1722,9 +2011,17 @@ impl App {
         {
             if InfoPage::is_close(x, y, main) {
                 self.close_page();
-            } else if let Some(jid) = page.person_at(x, y, main) {
-                self.info = None;
-                self.show_profile(jid, None);
+            } else {
+                match page.hit(x, y, main) {
+                    Some(super::info::Press::Person(jid)) => {
+                        self.info = None;
+                        self.show_profile(jid, None);
+                    }
+                    Some(super::info::Press::TakeBack) => {
+                        self.act(Command::React { message_id: page.message_id, emoji: String::new() });
+                    }
+                    None => {}
+                }
             }
             return Ok(());
         }
@@ -1756,6 +2053,14 @@ impl App {
                 None => Ok(()),
             };
         }
+        if let Some(page) = &self.transfers_page
+            && main.contains(x, y)
+        {
+            if let Some(press) = page.hit(x, y, &self.transfers, !self.save_folder.is_empty(), main) {
+                self.press_transfers(press);
+            }
+            return Ok(());
+        }
         if let Some(page) = &self.settings_page
             && main.contains(x, y)
         {
@@ -1772,8 +2077,19 @@ impl App {
             }
             return Ok(());
         }
+        if self.video_editor.is_some() && main.contains(x, y) {
+            return self.click_video_editor(x, y);
+        }
         if self.editor.is_some() && main.contains(x, y) {
             return self.click_editor(x, y);
+        }
+        if let Some(page) = &self.about
+            && main.contains(x, y)
+        {
+            return match page.hit(x, y, main) {
+                Some(press) => self.press_about(press),
+                None => Ok(()),
+            };
         }
         if let Some(page) = &self.group
             && main.contains(x, y)
@@ -1781,6 +2097,24 @@ impl App {
             self.notice = None;
             return match page.hit(x, y, main) {
                 Some(press) => self.press_group(press),
+                None => Ok(()),
+            };
+        }
+        if let Some(page) = &self.event
+            && main.contains(x, y)
+        {
+            self.notice = None;
+            return match page.hit(x, y, main) {
+                Some(press) => self.press_event(press),
+                None => Ok(()),
+            };
+        }
+        if let Some(page) = &self.community
+            && main.contains(x, y)
+        {
+            self.notice = None;
+            return match page.hit(x, y, main) {
+                Some(press) => self.press_community(press),
                 None => Ok(()),
             };
         }
@@ -1801,24 +2135,40 @@ impl App {
                 None => Ok(()),
             };
         }
+        if areas.player.contains(x, y) {
+            self.click_player(x, y, areas.player);
+            return Ok(());
+        }
+        if areas.details.contains(x, y) && self.has_side_pane() {
+            return self.click_side_pane(x, y, areas.details);
+        }
+        if areas.details.contains(x, y) {
+            return self.click_details(x, y, areas.details);
+        }
         if self.is_choosing() && self.link_panel.is_none() && main.contains(x, y) && !areas.composer.contains(x, y) {
             return self.click_choosing(x, y, areas);
         }
         if self.link_panel.is_none() && self.find.is_none() && areas.header.contains(x, y) {
             let open = self.conversation.chat_id;
             if let Some(chat) = self.chats.iter().find(|chat| Some(chat.id) == open) {
-                if find_button(areas.header, chat.is_group || self.backend.is_none()).contains(x, y) {
+                if find_button(areas.header, self.backend.is_none()).contains(x, y) {
                     return self.open_find();
                 }
-                if !chat.is_group && self.backend.is_some() {
+                if self.backend.is_some() {
                     let pressed = [false, true].into_iter().find(|video| call_button(areas.header, *video).contains(x, y));
                     if let Some(video) = pressed {
                         self.call_open_chat(video);
                         return Ok(());
                     }
                 }
-                let (jid, name) = (chat.jid.clone(), chat.name.clone());
-                self.show_profile(jid, Some(name));
+                if more_button(areas.header).contains(x, y) {
+                    let online = self.state == Some(State::Online) || self.backend.is_none();
+                    self.modal = Some(Modal::Chat(ChatMenu { chat: chat.clone(), online }));
+                } else if column_button(areas.header).contains(x, y) || areas.details.width == 0.0 {
+                    self.toggle_details(areas.header.width + areas.details.width);
+                } else {
+                    self.show_open_profile();
+                }
             }
             return Ok(());
         }
@@ -1871,10 +2221,10 @@ impl App {
                 return self.open_later();
             }
             if photo_button(areas.composer).contains(x, y) {
-                self.modal = Some(Modal::Attach);
+                self.modal = self.conversation.chat_id.map(|chat_id| Modal::Attach { chat_id, has_answers: !self.replies.is_empty() });
                 return Ok(());
             }
-            if self.has_photo() && bar_edit(areas.composer).contains(x, y) {
+            if !self.changeable().is_empty() && bar_edit(areas.composer).contains(x, y) {
                 self.press_edit();
                 return Ok(());
             }
@@ -1887,8 +2237,8 @@ impl App {
                 return self.cancel_draft();
             }
         }
-        if !self.recorded.is_idle() && voice::cancel_area(composer_box(areas.composer)).contains(x, y) {
-            self.cancel_recording();
+        if writing && !self.recorded.is_idle() && composer_box(areas.composer).contains(x, y) {
+            self.click_strip(x, y, composer_box(areas.composer));
             return Ok(());
         }
         if writing && !self.conversation.at_end() && newest_button(areas.messages).contains(x, y) {
@@ -1907,7 +2257,7 @@ impl App {
                 return Ok(());
             }
             if let Some(address) = self.conversation.link_at(x, y) {
-                actions::open_address(&address);
+                self.open_link(&address);
                 return Ok(());
             }
             match self.conversation.hit(x, y) {
@@ -1940,7 +2290,7 @@ impl App {
                     }
                     let text = message.map(|message| message.text.as_str());
                     if let Some(link) = text.and_then(first_web) {
-                        actions::open_address(&link.address);
+                        { let address = link.address.clone(); self.open_link(&address) };
                     }
                 }
                 Some(Hit::Quick { message_id, index }) => {
@@ -1958,14 +2308,8 @@ impl App {
                     self.place_boxes();
                     self.redraw();
                 }
-                Some(Hit::Reaction { message_id, index }) => {
-                    let emoji = self.conversation.message(message_id).and_then(|message| {
-                        message.reactions.get(index).map(|reaction| reaction.emoji.clone())
-                    });
-                    if let Some(emoji) = emoji {
-                        self.react(message_id, &emoji);
-                    }
-                }
+                // Who it was; yours can be taken back there.
+                Some(Hit::Reaction { message_id, .. }) => self.show_info(message_id),
                 Some(Hit::Sender { message_id }) => {
                     let sender = self.conversation.message(message_id).map(|message| message.sender.clone());
                     if let Some(jid) = sender {
@@ -1987,15 +2331,6 @@ impl App {
             self.notice = None;
             self.redraw();
         }
-        if areas.filters.contains(x, y) {
-            if let Some(filter) = filters::hit(x, y, areas.filters, self.has_archive(), &self.folders) {
-                self.filter = filter;
-                self.search.clear()?;
-                self.query.clear();
-                self.show_chats(false);
-            }
-            return Ok(());
-        }
         if areas.list.contains(x, y) {
             let Some(open) = self.sidebar.row_at(y, areas.list).map(|row| row.open.clone()) else {
                 return Ok(());
@@ -2014,8 +2349,8 @@ impl App {
     fn right_click(&mut self, x: f32, y: f32) {
         let areas = self.areas();
         let list = areas.list;
-        if areas.filters.contains(x, y) {
-            if let Some(Filter::Folder(id)) = filters::hit(x, y, areas.filters, self.has_archive(), &self.folders) {
+        if areas.rail.contains(x, y) {
+            if let Some(rail::Press::Filter(Filter::Folder(id))) = self.shown_rail().hit(x, y, areas.rail) {
                 self.modal = Some(Modal::Folder(id));
             }
             return;
@@ -2064,11 +2399,31 @@ impl App {
             menu.pinned = self.pins.iter().any(|pin| pin.id == id);
             menu.marked = marked.filter(|(of, _)| *of == id).map(|(_, text)| text);
             menu.quick = self.conversation.quick.clone();
+            menu.can_comment = !message.deleted && self.backend.is_some() && self.open_chat_entry().is_some_and(|chat| chat.announcements);
+            menu.can_report = !message.outgoing && !message.deleted && self.open_chat_entry().is_some_and(|chat| chat.is_group);
             self.modal = Some(Modal::Menu(menu));
         }
     }
 
     fn move_mouse(&mut self, at: Option<(f32, f32)>) {
+        if let Some((x, _)) = at
+            && self.move_edge(x)
+        {
+            return;
+        }
+        if let Some((x, y)) = at
+            && (self.drag_viewer(x, y) || self.drag_folder(y))
+        {
+            return;
+        }
+        if self.drag_video(at) {
+            return;
+        }
+        if let Some((x, _)) = at
+            && self.drag_recording(x, composer_box(self.areas().composer))
+        {
+            return;
+        }
         let main = main_area(self.areas());
         if let (Some(editor), Some((x, y))) = (&mut self.editor, at) {
             if editor.drag(x, y, main) {
@@ -2138,6 +2493,20 @@ impl App {
     fn wheel(&mut self, delta: f32, x: f32, y: f32) {
         let areas = self.areas();
         let main = main_area(areas);
+        if areas.rail.contains(x, y) {
+            self.rail_scroll = self.shown_rail().limit(self.rail_scroll + delta, areas.rail);
+            return self.redraw();
+        }
+        if areas.details.contains(x, y) && self.has_side_pane() {
+            return self.wheel_side_pane(delta);
+        }
+        if areas.details.contains(x, y) {
+            self.scroll_details(delta, areas.details);
+            return self.redraw();
+        }
+        if self.viewer.is_some() && main.contains(x, y) {
+            return self.zoom_viewer(delta, x, y, main);
+        }
         if main.contains(x, y) && self.viewer.is_none() && self.has_page() {
             if let Some(page) = &mut self.forward {
                 page.scroll_by(delta, main, &self.chats);
@@ -2147,11 +2516,19 @@ impl App {
             }
             if let Some(page) = &mut self.gallery {
                 page.scroll_by(delta, main);
+            } else if let Some(page) = &mut self.about {
+                page.scroll_by(delta, main);
             } else if let Some(page) = &mut self.group {
                 page.scroll_by(delta, main);
             }
             if let Some(page) = self.statuses_page.as_mut().filter(|_| self.forward.is_none() && self.info.is_none()) {
                 page.scroll_by(delta, &self.statuses, main);
+            }
+            if let Some(page) = &mut self.community {
+                page.scroll_by(delta, main);
+            }
+            if let Some(page) = &mut self.transfers_page {
+                page.scroll_by(delta, &self.transfers, main);
             }
             if let Some(page) = &mut self.calls_page {
                 page.scroll_by(delta, main);
@@ -2182,8 +2559,20 @@ impl App {
     }
 
     fn box_key(&mut self, key: VIRTUAL_KEY, from: HWND) -> Result<()> {
+        if let Some(pane) = self.pane_of_box(from).filter(|_| !is_size_key(key)) {
+            return self.pane_key(pane, key);
+        }
         let page = self.areas().messages.height * 0.85;
         match key {
+            VK_OEM_PLUS | VK_ADD => return self.step_size(1),
+            VK_OEM_MINUS | VK_SUBTRACT => return self.step_size(-1),
+            VK_0 | VK_NUMPAD0 => return self.step_size(0),
+            BOX_MENU => {
+                if from == self.composer.hwnd {
+                    self.modal = Some(Modal::TextBox(self.composer.word_at_mouse()));
+                }
+                return Ok(());
+            }
             CHAT_ABOVE => {
                 self.next_chat(-1);
                 return Ok(());
@@ -2216,7 +2605,9 @@ impl App {
             VK_RETURN if from == self.field.hwnd && self.statuses_page.is_some() => self.send_from_statuses()?,
             VK_RETURN if from == self.field.hwnd && self.is_finding() => self.press_find(super::find::Press::Older),
             VK_RETURN if from == self.field.hwnd && self.editor.is_some() => return self.write_on_photo(),
+            VK_RETURN if from == self.field.hwnd && self.event.is_some() => return self.next_event_line(),
             VK_RETURN if from == self.field.hwnd && self.poll.is_some() => return self.next_line(),
+            VK_RETURN if from == self.field.hwnd && self.about.is_some() => return self.save_about(),
             VK_RETURN if from == self.field.hwnd && self.group.is_some() => return self.save_group_name(),
             VK_RETURN if from == self.field.hwnd => self.save_field()?,
             VK_F if self.conversation.chat_id.is_some() && !self.has_page() => return self.open_find(),
@@ -2231,11 +2622,22 @@ impl App {
             VK_ESCAPE if self.video.is_none() && self.statuses_page.is_some() => self.close_statuses(),
             VK_ESCAPE if self.call_page || self.calls_page.is_some() => self.press_call(calls::Press::Close),
             VK_ESCAPE if self.later.is_some() => self.close_later(),
+            VK_ESCAPE if self.transfers_page.is_some() => self.press_transfers(super::transfers::Press::Close),
             VK_ESCAPE if self.settings_page.is_some() => self.press_settings(settings::Press::Close),
             VK_ESCAPE if self.gallery.is_some() => self.press_gallery(super::gallery::Press::Close),
             VK_ESCAPE if self.is_finding() => self.close_find(),
+            VK_ESCAPE if self.video_editor.is_some() => self.close_video_editor(),
             VK_ESCAPE if self.editor.is_some() => self.close_editor(),
             VK_ESCAPE if self.poll.is_some() => self.close_poll()?,
+            VK_ESCAPE if self.event.is_some() => self.close_event()?,
+            VK_ESCAPE if self.community.is_some() => return self.press_community(super::community::Press::Close),
+            VK_ESCAPE if self.about.as_ref().is_some_and(|page| page.editing.is_some()) => {
+                if let Some(page) = &mut self.about {
+                    page.editing = None;
+                }
+                self.place_boxes();
+            }
+            VK_ESCAPE if self.about.is_some() => return self.close_about(),
             VK_ESCAPE if self.group.as_ref().is_some_and(|page| page.naming) => {
                 if let Some(page) = &mut self.group {
                     page.naming = false;
@@ -2263,6 +2665,9 @@ impl App {
     }
 
     fn box_changed(&mut self, from: HWND) -> Result<()> {
+        if let Some(pane) = self.pane_of_box(from) {
+            return self.pane_written(pane);
+        }
         if from == self.search.hwnd {
             // Wait for a short pause in typing before searching.
             unsafe { SetTimer(Some(self.hwnd), SEARCH_TIMER, 120, None) };
@@ -2273,6 +2678,8 @@ impl App {
                 self.redraw();
             } else if self.poll.is_some() {
                 self.poll_written()?;
+            } else if self.event.is_some() {
+                self.event_written()?;
             } else if self.is_finding() {
                 self.run_find()?;
                 self.redraw();
@@ -2283,6 +2690,11 @@ impl App {
             if std::mem::replace(&mut self.has_text, has_text) != has_text {
                 self.redraw_part(Dirty::Composer);
             }
+            unsafe { SetTimer(Some(self.hwnd), WORDS_TIMER, 500, None) };
+            let one_line = self.composer.is_one_line();
+            if std::mem::replace(&mut self.one_line, one_line) != one_line {
+                self.place_boxes();
+            }
             self.note_typing();
             self.update_mentions()?;
             self.note_link()?;
@@ -2290,14 +2702,22 @@ impl App {
         }
     }
 
+    /// `dpi` is that of the screen; everything is drawn larger or smaller by
+    /// the size chosen in the settings.
     fn change_dpi(&mut self, dpi: u32) {
+        let dpi = (dpi * self.settings.size + 50) / 100;
         self.dpi = dpi as f32;
         self.canvas = None;
-        self.composer.set_font(FONT, dpi);
-        self.search.set_font(FONT, dpi);
-        self.field.set_font(FONT, dpi);
+        self.use_font_size();
         self.conversation.art.clear();
         self.load_emoji_art();
+    }
+
+    fn use_font_size(&mut self) {
+        let dpi = self.dpi.round() as u32;
+        self.composer.set_font(self.settings.words, dpi);
+        self.search.set_font(FONT, dpi);
+        self.field.set_font(FONT, dpi);
     }
 
     /// Opens twelve chats, scrolls each through 60 frames, then reports.
@@ -2351,26 +2771,31 @@ fn search_box(area: Rect) -> Rect {
     Rect { x: area.x + 14.0, y: area.y + 14.0, width: area.width - 28.0, height: 36.0 }
 }
 
+fn narrow_button(area: Rect) -> Rect {
+    let search = search_box(area);
+    Rect { x: search.x + search.width - 36.0, width: 34.0, ..search }
+}
+
 fn composer_box(area: Rect) -> Rect {
     let y = area.bottom() - COMPOSER + 6.0;
-    Rect { x: area.x + 136.0, y, width: (area.width - 208.0).max(0.0), height: COMPOSER - 18.0 }
+    Rect { x: area.x + 46.0, y, width: (area.width - 184.0).max(0.0), height: COMPOSER - 18.0 }
 }
 
 fn composer_button(area: Rect) -> Rect {
     let y = area.bottom() - COMPOSER + 11.0;
-    Rect { x: area.x + area.width - 62.0, y, width: 46.0, height: 46.0 }
+    Rect { x: area.x + area.width - 50.0, y, width: 44.0, height: 46.0 }
 }
 
 fn emoji_button(area: Rect) -> Rect {
-    Rect { x: area.x + 12.0, y: area.bottom() - COMPOSER + 15.0, width: 38.0, height: 38.0 }
+    Rect { x: area.x + area.width - 92.0, y: area.bottom() - COMPOSER + 15.0, width: 38.0, height: 38.0 }
 }
 
 fn photo_button(area: Rect) -> Rect {
-    Rect { x: area.x + 52.0, ..emoji_button(area) }
+    Rect { x: area.x + 8.0, ..emoji_button(area) }
 }
 
 fn later_button(area: Rect) -> Rect {
-    Rect { x: area.x + 92.0, ..emoji_button(area) }
+    Rect { x: area.x + area.width - 134.0, ..emoji_button(area) }
 }
 
 fn newest_button(messages: Rect) -> Rect {
@@ -2378,11 +2803,21 @@ fn newest_button(messages: Rect) -> Rect {
 }
 
 fn find_button(header: Rect, is_alone: bool) -> Rect {
-    Rect { x: header.x + header.width - if is_alone { 58.0 } else { 150.0 }, ..call_button(header, false) }
+    Rect { x: header.x + header.width - if is_alone { 138.0 } else { 226.0 }, ..call_button(header, false) }
 }
 
 fn call_button(header: Rect, video: bool) -> Rect {
-    Rect { x: header.x + header.width - if video { 104.0 } else { 58.0 }, y: 11.0, width: 42.0, height: 42.0 }
+    Rect { x: header.x + header.width - if video { 138.0 } else { 182.0 }, y: 11.0, width: 42.0, height: 42.0 }
+}
+
+/// Shows or hides the details beside the chat.
+fn column_button(header: Rect) -> Rect {
+    Rect { x: header.x + header.width - 94.0, ..call_button(header, false) }
+}
+
+/// The menu of the open chat.
+fn more_button(header: Rect) -> Rect {
+    Rect { x: header.x + header.width - 50.0, ..call_button(header, false) }
 }
 
 fn bar_hd(area: Rect) -> Rect {
@@ -2459,7 +2894,8 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
             }
             WM_GETMINMAXINFO => {
                 let limits = &mut *(lparam.0 as *mut MINMAXINFO);
-                let scale = |value: f32| (value * app.dpi / 96.0) as i32;
+                let dpi = GetDpiForWindow(hwnd) as f32;
+                let scale = |value: f32| (value * dpi / 96.0) as i32;
                 limits.ptMinTrackSize = POINT { x: scale(700.0), y: scale(400.0) };
                 Ok(())
             }
@@ -2474,6 +2910,7 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
             }
             WM_CLOSE => {
                 if !app.hide() {
+                    app.close_panes();
                     drop(app);
                     let _ = DestroyWindow(hwnd);
                 }
@@ -2483,10 +2920,23 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
                 app.tray_event(lparam.0 as u32 & 0xFFFF);
                 Ok(())
             }
+            // Setup is about to replace the program.
+            message if message == app.quit_asked && message != 0 => {
+                let result = app.quit();
+                drop(app);
+                if let Err(error) = result {
+                    eprintln!("{error}");
+                }
+                return LRESULT(0);
+            }
             message if message == app.taskbar_created && message != 0 => {
                 if let Some(tray) = &app.tray {
                     tray.add();
                 }
+                Ok(())
+            }
+            WM_VIDEO if wparam.0 >= super::player::FLOAT_CLOSED => {
+                app.float_event(wparam.0);
                 Ok(())
             }
             WM_VIDEO => {
@@ -2500,7 +2950,14 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
             WM_EVENTS => app.receive_events(),
             WM_BOX_KEY => app.box_key(VIRTUAL_KEY(wparam.0 as u16), HWND(lparam.0 as *mut _)),
             // The keyboard is here while a page covers the message box.
+            WM_KEYDOWN if app.viewer.is_some() && [VK_LEFT.0, VK_RIGHT.0].contains(&(wparam.0 as u16)) => {
+                app.turn_photo(wparam.0 as u16 == VK_LEFT.0);
+                Ok(())
+            }
             WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => app.box_key(VK_ESCAPE, hwnd),
+            WM_KEYDOWN if GetKeyState(VK_CONTROL.0.into()) < 0 && is_size_key(VIRTUAL_KEY(wparam.0 as u16)) => {
+                app.box_key(VIRTUAL_KEY(wparam.0 as u16), hwnd)
+            }
             WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => app.box_changed(HWND(lparam.0 as *mut _)),
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lparam);
@@ -2508,6 +2965,15 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
                 app.click(x as f32 * scale, y as f32 * scale)
             }
             WM_LBUTTONUP => {
+                if app.view.held.take().is_some() || app.drop_folder() {
+                    let _ = ReleaseCapture();
+                }
+                if app.leave_edge() {
+                    let _ = ReleaseCapture();
+                }
+                if app.trimming.take().is_some() || app.video_editor.as_mut().is_some_and(VideoEditor::stop) {
+                    let _ = ReleaseCapture();
+                }
                 if let Some(editor) = &mut app.editor {
                     editor.stop();
                     let _ = ReleaseCapture();
@@ -2518,6 +2984,13 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
                 Ok(())
             }
             WM_CAPTURECHANGED => {
+                app.view.held = None;
+                app.drop_folder();
+                app.leave_edge();
+                app.trimming = None;
+                if let Some(editor) = &mut app.video_editor {
+                    editor.stop();
+                }
                 app.marking = false;
                 if let Some(editor) = &mut app.editor {
                     editor.stop();
@@ -2560,6 +3033,11 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
                 let mut at = POINT { x, y };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at);
                 let notches = (wparam.0 >> 16) as i16 as f32 / 120.0;
+                const CONTROL: usize = 8;
+                if wparam.0 & CONTROL != 0 {
+                    let _ = app.step_size(if notches > 0.0 { 1 } else { -1 });
+                    return LRESULT(0);
+                }
                 let x = at.x as f32 * 96.0 / app.dpi;
                 let y = at.y as f32 * 96.0 / app.dpi;
                 app.wheel(-notches * 90.0, x, y);
@@ -2572,6 +3050,14 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
                     MEASURE_TIMER => app.measure(),
                     TYPING_TIMER => {
                         app.typing_tick();
+                        Ok(())
+                    }
+                    WORDS_TIMER => {
+                        app.check_words();
+                        Ok(())
+                    }
+                    CLIP_TIMER => {
+                        app.look_at_clipboard();
                         Ok(())
                     }
                     PASSING_TIMER => {
@@ -2631,7 +3117,7 @@ extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: L
         };
         // Menus and dialogs run their own message loop, which needs the app.
         if let Some(modal) = app.modal.take() {
-            let look = Look { engine: app.engine.clone(), theme: app.theme, factory: app.factory.clone() };
+            let look = Look { engine: app.engine.clone(), theme: app.theme, factory: app.factory.clone(), size: app.settings.size as f32 / 100.0 };
             drop(app);
             if let Some(choice) = modal.run(hwnd, &look)
                 && let Some(Ok(mut app)) = pointer.as_ref().map(RefCell::try_borrow_mut)

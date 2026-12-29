@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::store::chats::ChatChange;
+use crate::store::groups::Rule;
+use crate::store::labels::LabelChange;
 use crate::store::news::News;
 use crate::store::statuses::Audience;
 use crate::store::sync::Unread;
 use crate::store::worker::Worker;
+use crate::text::parts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -26,6 +29,13 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Communities(Vec<Community>),
+    Invite(Invite),
+    /// You are in this group now.
+    Joined { jid: String },
+    Requests { chat_id: i64, people: Vec<String> },
+    /// A choice for the whole account was made elsewhere.
+    Settings,
     State(State),
     /// Percentage of history received, when known.
     History(Option<u32>),
@@ -44,6 +54,10 @@ pub enum Update {
     Once { message_id: i64, path: PathBuf },
     /// A sticker's sound is here.
     Sound { message_id: i64, path: PathBuf },
+    /// So many bytes of a file have been downloaded, or uploaded.
+    Moved { message_id: i64, up: bool, done: u64, total: u64 },
+    /// Over, with the reason if it did not work.
+    MoveEnded { message_id: i64, problem: Option<String> },
     /// It could not be downloaded.
     NoFile { message_id: i64, reason: String },
     /// A profile picture was received or changed.
@@ -58,8 +72,15 @@ pub enum Update {
     Call(Call),
     /// Which pictures a call has changed.
     Pictures(Pictures),
-    /// A new picture from your camera or theirs.
-    Picture { mine: bool, picture: crate::live_video::Picture },
+    /// A new picture from your camera or theirs. In a call of several `from`
+    /// is the address of whoever it shows.
+    Picture { mine: bool, from: Option<String>, picture: crate::live_video::Picture },
+    /// Who is in the call of several people now.
+    Crowd(Crowd),
+    /// The address of a new call that others can join.
+    CallLink(String),
+    /// Answers [`Command::LookAtCall`].
+    CallInvite(CallInvite),
     /// The microphone is not as the screen shows it.
     Muted(bool),
     /// Answers [`Command::Audience`]; nothing when the phone has not said.
@@ -93,16 +114,113 @@ pub enum GroupChange {
     Admin(String, bool),
     /// Asks for the invite link.
     Link,
+    /// Makes a new one, which ends the old.
+    ResetLink,
+    Describe(String),
+    /// A square JPEG, or nothing to remove it.
+    Picture(Option<Vec<u8>>),
+    Rule(Rule, bool),
+    /// What the others see beside your name.
+    Label(String),
+    /// Lets someone in who asked to join, or not.
+    Answer(String, bool),
     Leave,
 }
 
+/// A group someone invites you to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub code: String,
+    pub name: String,
+    pub description: String,
+    pub members: usize,
+    /// An admin must let you in.
+    pub asks: bool,
+}
+
+/// What holds for the whole account, on your phone too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountChange {
+    /// Whether links you send show a preview.
+    Previews(bool),
+    KeepArchived(bool),
+    /// Seconds after which messages of new chats disappear.
+    Lasts(u32),
+    /// A short word on your profile, for a day; an empty one goes.
+    Note(String),
+}
+
+/// A community and the groups in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Community {
+    pub jid: String,
+    pub name: String,
+    /// You are one of its admins.
+    pub admin: bool,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub jid: String,
+    pub name: String,
+    /// 0 where that is not told.
+    pub people: u32,
+    /// Where the admins write to everybody.
+    pub announcements: bool,
+    pub joined: bool,
+}
+
+/// `community` and `group` are addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommunityChange {
+    New(String),
+    Add { community: String, group: String },
+    Remove { community: String, group: String },
+    Join { community: String, group: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEvent {
+    pub name: String,
+    pub place: String,
+    pub about: String,
+    pub start: i64,
+    /// 0 when that is not said.
+    pub end: i64,
+}
+
+/// Looks that WhatsApp's own apps know, with a colour like theirs.
+pub const LOOKS: [(&str, &str, u32); 3] =
+    [("Default-Blue@Minimal", "Blue", 0x2878C8), ("Royal-Blue@Tonal", "Royal blue", 0x3050C8), ("Emerald", "Emerald", 0x109868)];
+
 pub enum Command {
+    Label(LabelChange),
+    /// Asks which communities you are in.
+    Communities,
+    Community(CommunityChange),
+    Event { chat_id: i64, event: NewEvent },
+    Comment { message_id: i64, text: String },
+    /// Gives everyone in the chat one of [`LOOKS`]; none takes it away.
+    Look { chat_id: i64, look: Option<usize> },
+    NewGroup { name: String, people: Vec<String> },
+    /// Asks which group this code invites to.
+    Invite { code: String },
+    Join { code: String },
+    /// Asks who wants to join a group of yours.
+    Requests { chat_id: i64 },
+    Account(AccountChange),
+    /// Shows a message to the group's admins.
+    Report { message_id: i64 },
     /// `reply_to` is the message being answered, if any.
     Send { chat_id: i64, text: String, reply_to: Option<Reply>, mentions: Vec<String>, card: Option<Card> },
     /// Opens a page to make a card for its link.
     Preview { address: String },
     Voice { chat_id: i64, voice: Voice, reply_to: Option<Reply> },
     Photo { chat_id: i64, photo: Photo, reply_to: Option<Reply> },
+    /// Shares people of your contacts.
+    Cards { chat_id: i64, cards: Vec<parts::Card> },
+    Place { chat_id: i64, latitude: f64, longitude: f64 },
     Document { chat_id: i64, document: Document, reply_to: Option<Reply> },
     Video { chat_id: i64, video: Video, reply_to: Option<Reply> },
     Sticker { chat_id: i64, sticker: Sticker, reply_to: Option<Reply> },
@@ -134,8 +252,9 @@ pub enum Command {
     Chat { chat_id: i64, change: ChatChange },
     Group { chat_id: i64, change: GroupChange },
     SaveContact { jid: String, name: String },
-    /// `most` is how many answers one may choose; 0 for any number.
-    Poll { chat_id: i64, question: String, answers: Vec<String>, most: u32 },
+    /// `most` is how many answers one may choose; 0 for any number. `right`
+    /// is the place of the right one, which makes it a quiz.
+    Poll { chat_id: i64, question: String, answers: Vec<String>, most: u32, right: Option<usize> },
     /// Asks to hear when this person comes and goes.
     Watch { jid: String },
     Activity { chat_id: i64, activity: Activity },
@@ -143,6 +262,8 @@ pub enum Command {
     Once { message_id: i64 },
     /// Chooses options of a poll, by their places; none takes a vote back.
     Vote { message_id: i64, choices: Vec<usize> },
+    /// Stops a download or an upload.
+    StopMoving { message_id: i64 },
     /// Downloads the sound of a sticker.
     Sound { message_id: i64 },
     /// Downloads a message's file. When `asked` for by the user, the phone is
@@ -157,6 +278,19 @@ pub enum Command {
     /// `video` turns the camera on for a video call.
     Answer { id: String, video: bool },
     Camera(bool),
+    /// Calls these people together.
+    CallMany { people: Vec<String>, video: bool },
+    /// Rings more people into the call of several.
+    CallMore { people: Vec<String> },
+    /// Makes a link that others can join a call by.
+    NewCallLink { video: bool },
+    LookAtCall { address: String, video: bool },
+    JoinCall(CallInvite),
+    /// Shows your screen in the call, or stops that.
+    Screen(bool),
+    Hand(bool),
+    /// Lets someone into the call who waits, or not.
+    Admit { address: String, let_in: bool },
     /// Turns the other side's picture a quarter to the right.
     TurnPicture,
     /// Ends a call, or declines one that rings.
@@ -175,8 +309,19 @@ pub enum Command {
     Stop,
 }
 
+/// How a video is shown by whoever gets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoLook {
+    #[default]
+    Usual,
+    /// Without sound, over and over.
+    Gif,
+    Round,
+}
+
 #[derive(Clone, Debug)]
 pub struct Video {
+    pub look: VideoLook,
     pub path: PathBuf,
     pub caption: String,
     pub preview: Vec<u8>,
@@ -204,6 +349,42 @@ pub struct Call {
     pub phase: Phase,
 }
 
+/// Those in a call of several people, without you.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Crowd {
+    pub people: Vec<InCall>,
+    /// Address and name of those you may let in.
+    pub waiting: Vec<(String, String)>,
+    /// Your own hand is raised.
+    pub hand: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InCall {
+    /// As the call knows them.
+    pub address: String,
+    /// As the chats know them.
+    pub jid: String,
+    pub name: String,
+    /// Connected, not only rung.
+    pub here: bool,
+    pub hand: bool,
+    /// Shows their screen.
+    pub screen: bool,
+}
+
+/// A call that a link leads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallInvite {
+    pub address: String,
+    pub video: bool,
+    /// Whose link it is.
+    pub jid: String,
+    pub name: String,
+    /// Someone must let you in.
+    pub waits: bool,
+}
+
 /// The pictures in a call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pictures {
@@ -211,6 +392,8 @@ pub struct Pictures {
     pub theirs: bool,
     /// They would like to see each other.
     pub asked: bool,
+    /// What you send is your screen, not the camera.
+    pub screen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +447,9 @@ pub struct Voice {
     pub seconds: u32,
     pub waveform: Vec<u8>,
 }
+
+/// The setting that names the folder of your choice for downloads.
+pub const SAVE_FOLDER: &str = "save.folder";
 
 /// How files begin that may be seen once. They go when they are closed, or
 /// when RustyWhats next starts.

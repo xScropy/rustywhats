@@ -51,6 +51,8 @@ pub struct Look {
     pub engine: TextEngine,
     pub theme: Theme,
     pub factory: ID2D1Factory,
+    /// How much larger than usual everything is drawn.
+    pub size: f32,
 }
 
 struct Menu {
@@ -217,7 +219,7 @@ fn open(owner: HWND, look: &Look, menu: &Menu) -> Result<(HWND, Canvas)> {
         };
         // Fails harmlessly after the first time.
         RegisterClassW(&class);
-        let dpi = GetDpiForWindow(owner).max(96) as f32;
+        let dpi = GetDpiForWindow(owner).max(96) as f32 * look.size;
         let pixels = |length: f32| (length * dpi / 96.0).ceil() as i32;
         let size = (pixels(menu.width), pixels(menu.height));
         let mut mouse = POINT::default();
@@ -252,7 +254,7 @@ fn open(owner: HWND, look: &Look, menu: &Menu) -> Result<(HWND, Canvas)> {
 unsafe fn wait(owner: HWND, hwnd: HWND, menu: &Menu, canvas: &Canvas, look: &Look) -> Option<Pick> {
     unsafe {
         let front = GetForegroundWindow();
-        let scale = 96.0 / GetDpiForWindow(hwnd).max(96) as f32;
+        let scale = 96.0 / (GetDpiForWindow(hwnd).max(96) as f32 * look.size);
         let mut chosen = None;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {

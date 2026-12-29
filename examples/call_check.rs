@@ -39,10 +39,10 @@ impl Backend for Pretend {
                 }
             }
             Command::Camera(on) => {
-                (self.0)(Update::Pictures(Pictures { mine: on, theirs: on, asked: !on }));
+                (self.0)(Update::Pictures(Pictures { mine: on, theirs: on, asked: !on, screen: false }));
                 if on {
-                    (self.0)(Update::Picture { mine: true, picture: pattern(320, 180, 3).picture(0, 1, true) });
-                    (self.0)(Update::Picture { mine: false, picture: pattern(640, 360, 9).picture(1, 1, false) });
+                    (self.0)(Update::Picture { mine: true, from: None, picture: pattern(320, 180, 3).picture(0, 1, true) });
+                    (self.0)(Update::Picture { mine: false, from: None, picture: pattern(640, 360, 9).picture(1, 1, false) });
                 }
             }
             Command::HangUp { .. } => self.show(|call| call.phase = Phase::Ended("Call ended".into())),

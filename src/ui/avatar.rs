@@ -1,4 +1,4 @@
-//! How people and groups look: their picture, or a coloured tile with their
+//! How people and groups look: their picture, or a coloured circle with their
 //! initial, and a name colour that stays the same everywhere.
 
 use std::collections::HashMap;
@@ -62,7 +62,7 @@ pub fn paint(
     name: &str,
     place: Rect,
 ) -> Result<()> {
-    let radius = (place.width * 0.24).round();
+    let radius = place.width / 2.0;
     if let Some(picture) = images.get(&Key::Profile(jid.to_owned())) {
         return canvas.picture(place, radius, picture);
     }

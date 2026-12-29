@@ -2,10 +2,10 @@
 
 use rustywhats::store::calls::{NewCall, Outcome};
 use rustywhats::store::later::Plan;
-use rustywhats::store::receipts::Times;
+use rustywhats::store::receipts::{Response, Times};
 use rustywhats::store::statuses::{Audience, CHAT, LASTS};
 use rustywhats::store::sync::Incoming;
-use rustywhats::store::{Kind, Media, NewMessage, Status, Store};
+use rustywhats::store::{Kind, Media, NewMessage, Quote, Status, Store};
 
 const SARA: &str = "966500000001@s.whatsapp.net";
 const OMAR: &str = "966500000002@s.whatsapp.net";
@@ -93,6 +93,44 @@ fn your_status_keeps_who_it_was_for_and_who_saw_it() {
 }
 
 #[test]
+fn your_status_tells_who_reacted_answered_and_shared_it() {
+    let mut store = Store::in_memory().unwrap();
+    let chat_id = store.status_chat().unwrap();
+    let of = |id: &str, outgoing| NewMessage {
+        chat_id,
+        sender: if outgoing { "me" } else { SARA }.into(),
+        remote_id: id.into(),
+        time: NOW,
+        outgoing,
+        text: "نص".into(),
+        ..Default::default()
+    };
+    store.insert_messages(&[of("9", true), of("8", false)]).unwrap();
+    let id = store.statuses(NOW).unwrap()[0].items[0].id;
+    store.set_contact(OMAR, Some("Omar"), None).unwrap();
+    store.react(CHAT, "9", "5@lid", "💚", NOW + 1).unwrap();
+    store.note_reshare("9", "5@lid", NOW + 2).unwrap();
+    store.note_reshare("9", "5@lid", NOW + 3).unwrap();
+    store.note_reshare("8", OMAR, NOW).unwrap();
+    let quote = |id: &str| Some(Quote { remote_id: id.into(), sender: "me".into(), sender_name: String::new(), text: "نص".into() });
+    let answer = Incoming { quote: quote("9"), ..incoming(SARA, SARA, "a", NOW + 4, "جميل") };
+    let other = Incoming { quote: quote("7"), ..incoming(SARA, SARA, "b", NOW + 5, "x") };
+    store.save_incoming(&[answer, other]).unwrap();
+    // The number behind the private address becomes known later.
+    store.learn_aliases(&[("5@lid".into(), OMAR.into())]).unwrap();
+
+    let info = store.info(id).unwrap();
+    let shown = |all: &[Response]| -> Vec<(String, String, i64)> {
+        all.iter().map(|one| (one.person.jid.clone(), one.text.clone(), one.time)).collect()
+    };
+    assert_eq!(shown(&info.reactions), [(OMAR.into(), "💚".into(), NOW + 1)]);
+    assert_eq!(shown(&info.replies), [(SARA.into(), "جميل".into(), NOW + 4)]);
+    assert_eq!(shown(&info.reshares), [(OMAR.into(), String::new(), NOW + 2)]);
+    let theirs = store.statuses(NOW).unwrap()[1].items[0].id;
+    assert!(store.info(theirs).unwrap().reshares.is_empty(), "only yours");
+}
+
+#[test]
 fn only_saved_people_with_a_number_can_see_a_status() {
     let mut store = Store::in_memory().unwrap();
     store.use_account(OMAR).unwrap();
@@ -124,6 +162,26 @@ fn a_message_for_later_is_sent_once_or_asked_about() {
     assert!(!store.find_missed(NOW + 99_999).unwrap(), "told once");
     store.unschedule(far).unwrap();
     assert!(store.scheduled().unwrap().is_empty());
+}
+
+#[test]
+fn a_repeated_message_goes_every_day_and_skips_missed_ones() {
+    const DAY: i64 = 86_400;
+    let mut store = Store::in_memory().unwrap();
+    let chat = store.upsert_chat(SARA, "سارة", false).unwrap();
+    // On a full minute, as they are chosen.
+    let first = NOW / 60 * 60 + 60;
+    let id = store.schedule_again(chat, "صباح الخير", first, 1).unwrap();
+    assert_eq!(store.due_here(first).unwrap()[0].id, id, "never handed to WhatsApp");
+    assert!(store.release(id, "A1", first).unwrap());
+    let next = store.scheduled().unwrap()[0].send_at;
+    assert!((next - first - DAY).abs() <= 3_600, "the same hour, whatever the clock did");
+    assert!(store.due_here(first + 60).unwrap().is_empty());
+    // The computer was off for three days.
+    assert!(!store.find_missed(next + 3 * DAY + 4_000).unwrap(), "nothing is asked");
+    let later = store.scheduled().unwrap()[0].clone();
+    assert!(later.send_at > next + 3 * DAY + 4_000 && later.plan == Plan::Here);
+    assert_eq!(store.page(chat, None, 9).unwrap().len(), 1);
 }
 
 #[test]

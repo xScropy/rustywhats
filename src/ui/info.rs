@@ -1,4 +1,5 @@
-//! Who has read a message, who has only received it, and who has not.
+//! Who has read a message, who has only received it, who has not, and who
+//! reacted to it. For a status also who answered it and who shared it on.
 
 use windows::core::Result;
 
@@ -9,7 +10,7 @@ use super::images::Images;
 use super::text::{Style, TextEngine, icon};
 use super::theme::Theme;
 use crate::store::people::Person;
-use crate::store::receipts::{Info, Times};
+use crate::store::receipts::{Info, Reader, Response, Times};
 
 const ROW: f32 = 52.0;
 const HEADING: f32 = 40.0;
@@ -24,9 +25,17 @@ pub struct InfoPage {
     scroll: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Press {
+    Person(String),
+    /// Your own reaction goes.
+    TakeBack,
+}
+
 enum Item<'a> {
     Heading(String),
-    Person(&'a Person, Option<Times>),
+    /// With what is known about them, and their reaction.
+    Person(&'a Person, Option<String>, Option<&'a Response>),
     Note(&'static str),
 }
 
@@ -42,20 +51,41 @@ impl InfoPage {
         let heading = |name: &str, count: usize| {
             Item::Heading(if self.is_group { format!("{name}: {count}") } else { name.to_owned() })
         };
+        if !info.reactions.is_empty() {
+            items.push(heading("Reactions", info.reactions.len()));
+        }
+        let reacted = |one: &Response| when(one.time) + if one.mine { "  ·  Click to take it back" } else { "" };
+        items.extend(info.reactions.iter().map(|one| Item::Person(&one.person, Some(reacted(one)), Some(one))));
+        if !info.mine {
+            if info.reactions.is_empty() {
+                items.push(Item::Note("No reactions any more."));
+            }
+            return items;
+        }
+        if !info.replies.is_empty() {
+            items.push(heading("Replies", info.replies.len()));
+        }
+        let reply = |one: &Response| format!("{}  ·  {}", when(one.time), one.text);
+        items.extend(info.replies.iter().map(|one| Item::Person(&one.person, Some(reply(one)), None)));
+        if !info.reshares.is_empty() {
+            items.push(heading("Shared on their status", info.reshares.len()));
+        }
+        items.extend(info.reshares.iter().map(|one| Item::Person(&one.person, Some(when(one.time)), None)));
         items.push(heading("Read by", info.read.len()));
-        items.extend(info.read.iter().map(|reader| Item::Person(&reader.person, Some(reader.times))));
+        let seen = |reader: &Reader| Some(describe(reader.times));
+        items.extend(info.read.iter().map(|reader| Item::Person(&reader.person, seen(reader), None)));
         if info.read.is_empty() {
             items.push(Item::Note("Nobody yet. Some people turn read receipts off."));
         }
         if self.is_group || !info.delivered.is_empty() {
             items.push(heading("Delivered, not read", info.delivered.len()));
         }
-        items.extend(info.delivered.iter().map(|reader| Item::Person(&reader.person, Some(reader.times))));
+        items.extend(info.delivered.iter().map(|reader| Item::Person(&reader.person, seen(reader), None)));
         if info.complete {
             if self.is_group || !info.waiting.is_empty() {
                 items.push(heading("Not delivered yet", info.waiting.len()));
             }
-            items.extend(info.waiting.iter().map(|person| Item::Person(person, None)));
+            items.extend(info.waiting.iter().map(|person| Item::Person(person, None, None)));
         } else {
             items.push(Item::Note("Asking WhatsApp who else is in this group…"));
         }
@@ -87,8 +117,7 @@ impl InfoPage {
         self.scroll = (self.scroll + delta).clamp(0.0, (height - (area.height - TOP - 12.0)).max(0.0));
     }
 
-    /// The person on the line at this point.
-    pub fn person_at(&self, x: f32, y: f32, area: Rect) -> Option<String> {
+    pub fn hit(&self, x: f32, y: f32, area: Rect) -> Option<Press> {
         let list = Rect { y: area.y + TOP, height: area.height - TOP, ..Self::column(area) };
         if !list.contains(x, y) {
             return None;
@@ -96,10 +125,13 @@ impl InfoPage {
         let wanted = y - list.y + self.scroll;
         let mut found = None;
         Self::place(&self.items(), |item, top, height| {
-            if let Item::Person(person, _) = item
+            if let Item::Person(person, _, reaction) = item
                 && (top..top + height).contains(&wanted)
             {
-                found = Some(person.jid.clone());
+                found = Some(match reaction {
+                    Some(reaction) if reaction.mine => Press::TakeBack,
+                    _ => Press::Person(person.jid.clone()),
+                });
             }
         });
         found
@@ -132,16 +164,19 @@ impl InfoPage {
                         .label(text, Style::Strong, list.width)?
                         .draw(target, list.x, y + 13.0, &canvas.brush(theme.accent)?),
                     Item::Note(text) => engine.label(text, Style::Small, list.width)?.draw(target, list.x, y + 6.0, &muted),
-                    Item::Person(person, times) => {
+                    Item::Person(person, detail, reaction) => {
                         let name = person.name();
                         let face = Rect { x: list.x, y: y + 8.0, width: 36.0, height: 36.0 };
                         avatar::paint(canvas, engine, images, &person.jid, &name, face)?;
-                        let lone = times.is_none();
-                        let top = if lone { 15.0 } else { 5.0 };
-                        engine.label(&name, Style::Body, list.width - 60.0)?.draw(target, list.x + 48.0, y + top, &ink);
-                        if let Some(times) = times {
-                            let detail = engine.label(&describe(*times), Style::Small, list.width - 60.0)?;
-                            detail.draw(target, list.x + 48.0, y + 27.0, &muted);
+                        let top = if detail.is_none() { 15.0 } else { 5.0 };
+                        let room = list.width - if reaction.is_some() { 110.0 } else { 60.0 };
+                        engine.label(&name, Style::Body, room)?.draw(target, list.x + 48.0, y + top, &ink);
+                        if let Some(detail) = detail {
+                            engine.label(detail, Style::Small, room)?.draw(target, list.x + 48.0, y + 27.0, &muted);
+                        }
+                        if let Some(reaction) = reaction {
+                            let label = engine.label(&reaction.text, Style::Emoji, 50.0)?;
+                            label.draw(target, list.x + list.width - label.width - 6.0, y + 8.0, &ink);
                         }
                     }
                 }
@@ -170,7 +205,6 @@ fn describe(times: Times) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::receipts::Reader;
 
     const AREA: Rect = Rect { x: 335.0, y: 0.0, width: 700.0, height: 700.0 };
 
@@ -184,27 +218,76 @@ mod tests {
             times: Times { delivered: 5, read, played: 0 },
         };
         let info = Info {
+            mine: true,
             read: vec![reader("a", 9)],
             delivered: vec![reader("b", 0)],
             waiting: vec![person("c")],
             complete: true,
+            ..Default::default()
         };
         InfoPage::new(1, "نص".into(), 1, true, info)
     }
 
     #[test]
     fn each_person_can_be_opened_from_their_line() {
-        let page = page();
+        let mut page = page();
         let column = InfoPage::column(AREA);
         let mut found = Vec::new();
         for y in (TOP as i32..700).step_by(5) {
-            if let Some(jid) = page.person_at(column.x + 60.0, y as f32, AREA)
-                && !found.contains(&jid)
+            if let Some(press) = page.hit(column.x + 60.0, y as f32, AREA)
+                && !found.contains(&press)
             {
-                found.push(jid);
+                found.push(press);
             }
         }
-        assert_eq!(found, ["a", "b", "c"]);
+        assert_eq!(found, ["a", "b", "c"].map(|jid| Press::Person(jid.into())));
+        page.info.reactions = vec![Response { person: person("you"), text: "👍".into(), time: 5, mine: true }];
+        assert_eq!(page.hit(column.x + 60.0, TOP + HEADING + 10.0, AREA), Some(Press::TakeBack));
+    }
+
+    #[test]
+    fn responses_come_first_and_are_all_there_is_for_others_messages() {
+        let mut page = page();
+        let one = |name: &str, text: &str| vec![Response { person: person(name), text: text.into(), time: 5, mine: false }];
+        (page.info.reactions, page.info.replies, page.info.reshares) = (one("d", "👍"), one("e", "جميل"), one("f", ""));
+        let shown = |page: &InfoPage| -> Vec<String> {
+            let text = |item: Item| match item {
+                Item::Heading(text) => text,
+                Item::Person(person, _, emoji) => format!("{}{}", person.jid, emoji.map_or("", |one| &one.text)),
+                Item::Note(text) => text.into(),
+            };
+            page.items().into_iter().map(text).collect()
+        };
+        let all = shown(&page);
+        assert_eq!(all[..8], ["Reactions: 1", "d👍", "Replies: 1", "e", "Shared on their status: 1", "f", "Read by: 1", "a"]);
+        page.info.mine = false;
+        assert_eq!(shown(&page), ["Reactions: 1", "d👍"]);
+    }
+
+    /// Draws the page into the file named by `RUSTYWHATS_PICTURE`, to be looked at.
+    #[test]
+    #[ignore = "makes a picture for the eye"]
+    fn picture_of_the_page() {
+        let mut page = page();
+        let one = |name: &str, text: &str| Response { person: person(name), text: text.into(), time: clock::now(), mine: name == "You" };
+        page.info.reactions = vec![one("سارة", "💚"), one("You", "😂")];
+        page.info.replies = vec![one("Noura", "ما شاء الله، المكان جميل جدا 😍")];
+        page.info.reshares = vec![one("Khaled", "")];
+        let canvas = super::super::canvas::tests_surface(1400, 700, 96.0);
+        let engine = TextEngine::new(16.0).unwrap();
+        unsafe { canvas.target.BeginDraw() };
+        for (x, look) in [(0.0, super::super::theme::Look::Dark), (700.0, super::super::theme::Look::Light)] {
+            let (theme, area) = (Theme::choose(look, super::super::theme::Colors::Blue), Rect { x, ..AREA });
+            canvas.fill(area, theme.page).unwrap();
+            page.paint(&canvas, &engine, &Images::default(), &theme, area).unwrap();
+        }
+        unsafe { canvas.target.EndDraw(None, None).unwrap() };
+        canvas
+            .with_pixels(|pixels, _| {
+                std::fs::write(std::env::var("RUSTYWHATS_PICTURE").unwrap(), pixels).unwrap();
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

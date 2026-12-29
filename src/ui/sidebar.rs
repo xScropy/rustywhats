@@ -13,8 +13,10 @@ use crate::store::{Chat, Cursor, Message};
 use crate::text::direction::excerpt;
 use crate::text::look;
 
-const ROW: f32 = 72.0;
-const PADDING: f32 = 20.0;
+const USUAL: f32 = 62.0;
+/// Closer together, in the compact look.
+const DENSE: f32 = 46.0;
+const PADDING: f32 = 12.0;
 const TILE: f32 = 44.0;
 
 /// What a click on a row does.
@@ -42,6 +44,8 @@ pub struct Row {
     /// The preview is what someone does right now.
     is_live: bool,
     muted: bool,
+    /// The colours of its labels.
+    tints: Vec<u32>,
     labels: Option<Labels>,
 }
 
@@ -78,6 +82,7 @@ impl Row {
             time: chat.last_time,
             unread: chat.unread,
             pinned: chat.pinned,
+            tints: chat.labels.iter().take(4).map(crate::store::labels::Label::tint).collect(),
             labels: None,
         }
     }
@@ -96,7 +101,7 @@ impl Row {
     }
 
     fn plain(open: Open, jid: String, title: String, preview: String) -> Self {
-        Self { open, jid, title, outgoing: false, preview, time: 0, unread: 0, pinned: false, is_draft: false, is_live: false, muted: false, labels: None }
+        Self { open, jid, title, outgoing: false, preview, time: 0, unread: 0, pinned: false, is_draft: false, is_live: false, muted: false, tints: Vec::new(), labels: None }
     }
 
     pub fn from_match(message: &Message, chat: &Chat, query: &str) -> Self {
@@ -105,13 +110,14 @@ impl Row {
             jid: chat.jid.clone(),
             title: chat.name.clone(),
             outgoing: message.outgoing,
-            preview: excerpt(&message.text, query),
+            preview: if message.text.is_empty() { message.kind.label().to_owned() } else { excerpt(&message.text, query) },
             time: message.time,
             unread: 0,
             pinned: false,
             is_draft: false,
             is_live: false,
             muted: false,
+            tints: Vec::new(),
             labels: None,
         }
     }
@@ -122,9 +128,18 @@ pub struct Sidebar {
     rows: Vec<Row>,
     scroll: f32,
     width: f32,
+    pub dense: bool,
 }
 
 impl Sidebar {
+    fn row(&self) -> f32 {
+        if self.dense { DENSE } else { USUAL }
+    }
+
+    pub fn lay_out_again(&mut self) {
+        self.rows.iter_mut().for_each(|row| row.labels = None);
+    }
+
     pub fn set_rows(&mut self, rows: Vec<Row>, keep_scroll: bool) {
         self.rows = rows;
         if !keep_scroll {
@@ -145,12 +160,12 @@ impl Sidebar {
     }
 
     pub fn scroll_by(&mut self, delta: f32, area: Rect) {
-        let limit = (self.rows.len() as f32 * ROW - area.height).max(0.0);
+        let limit = (self.rows.len() as f32 * self.row() - area.height).max(0.0);
         self.scroll = (self.scroll + delta).clamp(0.0, limit);
     }
 
     pub fn row_at(&self, y: f32, area: Rect) -> Option<&Row> {
-        self.rows.get(((y - area.y + self.scroll) / ROW) as usize)
+        self.rows.get(((y - area.y + self.scroll) / self.row()) as usize)
     }
 
     pub fn paint(
@@ -168,19 +183,20 @@ impl Sidebar {
         }
         self.scroll_by(0.0, area);
         let today = clock::local(clock::now());
-        let first = (self.scroll / ROW) as usize;
-        let count = (area.height / ROW) as usize + 2;
+        let height = self.row();
+        let first = (self.scroll / height) as usize;
+        let count = (area.height / height) as usize + 2;
         let scroll = self.scroll;
-        let content = self.rows.len() as f32 * ROW;
+        let content = self.rows.len() as f32 * height;
         let rows = self.rows.iter_mut().enumerate().skip(first).take(count);
         canvas.clipped(area, || {
             for (index, row) in rows {
-                let y = area.y + index as f32 * ROW - scroll;
+                let y = area.y + index as f32 * height - scroll;
                 let is_selected = match row.open {
                     Open::Chat { chat_id, at: None } => selected == Some(chat_id),
                     _ => false,
                 };
-                let place = Rect { y, height: ROW, ..area };
+                let place = Rect { y, height, ..area };
                 paint_row(canvas, engine, images, theme, place, row, is_selected, today)?;
             }
             if content > area.height {
@@ -210,38 +226,45 @@ fn paint_row(
     }
     let Some(labels) = &row.labels else { return Ok(()) };
     if selected {
-        let place = Rect { x: area.x + 8.0, y: area.y + 2.0, width: area.width - 17.0, height: area.height - 4.0 };
-        canvas.fill_rounded(place, 14.0, theme.selected)?;
+        let place = Rect { x: area.x + 4.0, y: area.y + 1.0, width: area.width - 11.0, height: area.height - 2.0 };
+        canvas.fill_rounded(place, 10.0, theme.selected)?;
     }
     let (ink, muted) = (canvas.brush(theme.ink)?, canvas.brush(theme.muted)?);
     let target = &canvas.target;
 
-    let tile = Rect { x: area.x + PADDING, y: area.y + 14.0, width: TILE, height: TILE };
+    // The compact row moves both lines and the picture up a little.
+    let is_dense = area.height < USUAL;
+    let (side, up, low) = if is_dense { (34.0, 6.0, 11.0) } else { (TILE, 0.0, 0.0) };
+    let tile = Rect { x: area.x + PADDING + (TILE - side) / 2.0, y: area.y + (area.height - side) / 2.0, width: side, height: side };
     avatar::paint(canvas, engine, images, &row.jid, &row.title, tile)?;
 
-    let text_x = tile.x + TILE + 12.0;
+    let text_x = area.x + PADDING + TILE + 12.0;
     let right = area.x + area.width - PADDING;
-    labels.title.draw(target, text_x, area.y + 14.0, &ink);
-    labels.time.draw(target, right - labels.time.width, area.y + 17.0, &muted);
+    labels.title.draw(target, text_x, area.y + 9.0 - up, &ink);
+    for (at, tint) in row.tints.iter().enumerate() {
+        let dot = Rect { x: text_x + labels.title.width + 8.0 + at as f32 * 12.0, y: area.y + 16.0 - up, width: 9.0, height: 9.0 };
+        canvas.fill_rounded(dot, 4.5, *tint)?;
+    }
+    labels.time.draw(target, right - labels.time.width, area.y + 12.0 - up, &muted);
     let mut preview_x = text_x;
     if let Some(you) = &labels.you {
         let tone = if row.is_draft { canvas.brush(theme.accent)? } else { muted.clone() };
-        you.draw(target, text_x, area.y + 38.0, &tone);
+        you.draw(target, text_x, area.y + 33.0 - low, &tone);
         preview_x += you.width + 5.0;
     }
     let tone = if row.is_live { canvas.brush(theme.accent)? } else { muted.clone() };
-    labels.preview.draw(target, preview_x, area.y + 38.0, &tone);
+    labels.preview.draw(target, preview_x, area.y + 33.0 - low, &tone);
     if let Some(quiet) = &labels.quiet {
-        quiet.draw(target, right - labels.time.width - quiet.width - 6.0, area.y + 16.0, &muted);
+        quiet.draw(target, right - labels.time.width - quiet.width - 6.0, area.y + 11.0 - up, &muted);
     }
     if let Some(unread) = &labels.unread {
         let width = (unread.width + 12.0).max(20.0);
-        let badge = Rect { x: right - width, y: area.y + 39.0, width, height: 19.0 };
-        canvas.fill_rounded(badge, 8.0, theme.accent)?;
+        let badge = Rect { x: right - width, y: area.y + 34.0 - low, width, height: 19.0 };
+        canvas.fill_rounded(badge, 9.5, if row.muted { theme.selected } else { theme.accent })?;
         let x = badge.x + (width - unread.width) / 2.0;
-        unread.draw(target, x, badge.y + 1.5, &canvas.brush(theme.on_accent)?);
+        unread.draw(target, x, badge.y + 1.5, &canvas.brush(if row.muted { theme.ink } else { theme.on_accent })?);
     } else if row.pinned {
-        let mark = Rect { x: right - 7.0, y: area.y + 46.0, width: 7.0, height: 7.0 };
+        let mark = Rect { x: right - 7.0, y: area.y + 41.0 - low, width: 7.0, height: 7.0 };
         canvas.fill_rounded(mark, 2.0, theme.accent)?;
     }
     Ok(())
@@ -263,7 +286,7 @@ fn make_labels(engine: &TextEngine, row: &Row, width: f32, today: Local) -> Resu
     let you_width = you.as_ref().map_or(0.0, |you| you.width + 5.0);
     let badge = if unread.is_some() || row.pinned { 38.0 } else { 0.0 };
     Ok(Labels {
-        title: engine.label(&row.title, Style::Strong, text_width - time.width - 10.0 - if row.muted { 22.0 } else { 0.0 })?,
+        title: engine.label(&row.title, Style::Strong, text_width - time.width - 10.0 - if row.muted { 22.0 } else { 0.0 } - row.tints.len() as f32 * 12.0)?,
         quiet: if row.muted { Some(engine.label(icon::QUIET, Style::Icon, 24.0)?) } else { None },
         preview: engine.label(&row.preview, Style::Body, text_width - badge - you_width)?,
         you,

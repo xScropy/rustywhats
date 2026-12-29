@@ -5,6 +5,7 @@ use windows::core::Result;
 use super::avatar;
 use super::canvas::{Canvas, Rect};
 use super::clock;
+use super::conversation::Playing;
 use super::emoji::Quick;
 use super::emoji_art::EmojiArt;
 use super::images::{Images, Key};
@@ -62,6 +63,8 @@ pub struct Shown<'a> {
     /// Reactions offered with one click.
     pub quick: &'a Quick,
     pub art: &'a EmojiArt,
+    /// A spoken status that is being heard.
+    pub playing: Option<Playing>,
 }
 
 const ROW: f32 = 74.0;
@@ -237,7 +240,7 @@ impl StatusPage {
                 // The outer thirds turn the page, the middle plays a video.
                 match (x - stage.x) / stage.width {
                     part if part < 0.33 => Some(Press::Previous),
-                    part if part < 0.67 && item.kind == Kind::Video => Some(Press::Watch),
+                    part if part < 0.67 && matches!(item.kind, Kind::Video | Kind::Voice) => Some(Press::Watch),
                     _ => Some(Press::Next),
                 }
             }
@@ -312,7 +315,7 @@ impl StatusPage {
                 canvas.fill_rounded(row, 14.0, theme.panel)?;
                 let face = Rect { x: row.x + 12.0, y: row.y + 10.0, width: 46.0, height: 46.0 };
                 let ring = Rect { x: face.x - 3.0, y: face.y - 3.0, width: 52.0, height: 52.0 };
-                canvas.fill_rounded(ring, 14.0, if author.has_new() { theme.accent } else { theme.line })?;
+                canvas.fill_rounded(ring, 26.0, if author.has_new() { theme.accent } else { theme.line })?;
                 let own = shown.own.filter(|_| author.is_me);
                 let (jid, name) = match own {
                     Some(own) => (own.jid.as_str(), own.name()),
@@ -378,7 +381,7 @@ impl StatusPage {
         engine.label(&time, Style::Small, 260.0)?.draw(target, face.x + 56.0, face.y + 24.0, &soft);
 
         let stage = stage(area);
-        canvas.clipped(stage, || self.paint_item(canvas, engine, images, theme, item, stage))?;
+        canvas.clipped(stage, || self.paint_item(shown, canvas, engine, images, theme, item, stage))?;
 
         if author.is_me {
             let seen = item.reactions.iter().map(|reaction| reaction.emoji.as_str()).collect::<String>();
@@ -406,8 +409,10 @@ impl StatusPage {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_item(
         &self,
+        shown: &Shown,
         canvas: &Canvas,
         engine: &TextEngine,
         images: &Images,
@@ -428,9 +433,20 @@ impl StatusPage {
         let large = large.and_then(|file| images.get(&Key::Large(file.clone())));
         let picture = large.or_else(|| if item.has_thumb { images.get(&Key::Preview(item.id)) } else { None });
         let room = if item.text.is_empty() { stage } else { Rect { height: stage.height - 58.0, ..stage } };
+        let playing = shown.playing.filter(|playing| playing.message_id == item.id);
         match (picture, item.kind) {
+            (_, Kind::Voice) => {
+                let tint = if item.media.tint == 0 { TINTS[0] } else { item.media.tint & 0xFF_FFFF };
+                canvas.fill_rounded(room, 18.0, tint)?;
+                let line = Rect { x: room.x + room.width * 0.2, y: room.y + room.height / 2.0 + 56.0, width: room.width * 0.6, height: 4.0 };
+                canvas.fill_rounded(line, 2.0, 0xC8D2DE)?;
+                let progress = playing.map_or(0.0, |playing| playing.progress.clamp(0.0, 1.0));
+                canvas.fill_rounded(Rect { width: line.width * progress, ..line }, 2.0, theme.accent)?;
+                let length = engine.label(&clock::length(item.media.seconds), Style::Body, line.width)?;
+                length.draw(&canvas.target, room.x + (room.width - length.width) / 2.0, line.y + 14.0, &light);
+            }
             (Some(picture), _) => canvas.picture(room.fit(picture.width, picture.height), 12.0, picture)?,
-            (None, Kind::Voice | Kind::Audio) => {
+            (None, Kind::Audio) => {
                 let label = engine.label("Voice status. Listen to it on your phone.", Style::Body, room.width)?;
                 label.draw(&canvas.target, room.x + (room.width - label.width) / 2.0, room.y + room.height / 2.0, &light);
             }
@@ -439,10 +455,10 @@ impl StatusPage {
                 label.draw(&canvas.target, room.x + (room.width - label.width) / 2.0, room.y + room.height / 2.0, &light);
             }
         }
-        if item.kind == Kind::Video {
+        if matches!(item.kind, Kind::Video | Kind::Voice) {
             let button = Rect { x: room.x + room.width / 2.0 - 32.0, y: room.y + room.height / 2.0 - 32.0, width: 64.0, height: 64.0 };
             canvas.fill_rounded(button, 20.0, theme.accent)?;
-            let symbol = engine.label(icon::PLAY, Style::Icon, 40.0)?;
+            let symbol = engine.label(if playing.is_some_and(|playing| !playing.paused) { icon::PAUSE } else { icon::PLAY }, Style::Icon, 40.0)?;
             symbol.draw(&canvas.target, button.x + (64.0 - symbol.width) / 2.0, button.y + 22.0, &canvas.brush(theme.on_accent)?);
         }
         if !item.text.is_empty() {
@@ -539,7 +555,7 @@ mod tests {
     fn only_your_own_status_offers_viewers_and_deleting() {
         let authors = authors();
         let offered = super::super::emoji::quick(Vec::new());
-        let shown = Shown { authors: &authors, own: None, audience: None, picked: false, quick: &offered, art: &EmojiArt::default() };
+        let shown = Shown { authors: &authors, own: None, audience: None, picked: false, quick: &offered, art: &EmojiArt::default(), playing: None };
         let mut page = StatusPage::new().unwrap();
         let press = |page: &StatusPage, place: Rect| {
             let (x, y) = middle(place);
@@ -563,7 +579,7 @@ mod tests {
         let mut page = StatusPage::new().unwrap();
         page.mode = Mode::New { tint: 0, has_picture: false };
         let (x, y) = middle(people_row(AREA));
-        let hit = |audience, picked| page.hit(x, y, &Shown { authors: &[], own: None, audience, picked, quick: &Vec::new(), art: &EmojiArt::default() }, AREA);
+        let hit = |audience, picked| page.hit(x, y, &Shown { authors: &[], own: None, audience, picked, quick: &Vec::new(), art: &EmojiArt::default(), playing: None }, AREA);
         assert_eq!(hit(None, false), Some(Press::People));
         assert_eq!(hit(Some(&audience), true), Some(Press::People));
         assert_eq!(hit(Some(&audience), false), None);

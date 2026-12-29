@@ -3,12 +3,16 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetForegroundWindow};
 use windows::core::{GUID, Interface, Result};
 
 use crate::video::Session;
@@ -18,6 +22,10 @@ pub const RATE: u32 = 15;
 /// Bits each second, from the best line to the worst.
 pub const BITRATES: [u32; 5] = [900_000, 600_000, 380_000, 220_000, 130_000];
 const LONGEST: u32 = 640;
+/// Of the screen, whose letters must stay readable.
+const LONGEST_SCREEN: u32 = 1_280;
+/// People whose pictures are unpacked at the same time.
+const MOST_SEEN: usize = 8;
 
 /// A picture as cameras and codecs keep it: brightness for every point, then
 /// two colour values for every four.
@@ -293,8 +301,122 @@ impl Decoder {
     }
 }
 
+/// What is filmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Camera,
+    /// The screen the window in use is on.
+    Screen,
+    /// A moving pattern, for tests.
+    Pattern,
+}
+
+/// The opposite of [`Yuv::picture`]: `data` is BGRA, both sides are even.
+fn yuv_of(width: u32, height: u32, data: &[u8]) -> Yuv {
+    let (wide, high) = (width as usize, height as usize);
+    let point = |x: usize, y: usize| {
+        let at = (y * wide + x) * 4;
+        [data[at + 2], data[at + 1], data[at]].map(i32::from)
+    };
+    let mut out = Vec::with_capacity(Yuv::size(width, height));
+    for pixel in data.as_chunks::<4>().0.iter().take(wide * high) {
+        let [blue, green, red, _] = pixel.map(i32::from);
+        out.push((((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16) as u8);
+    }
+    for y in (0..high).step_by(2) {
+        for x in (0..wide).step_by(2) {
+            let four = [point(x, y), point(x + 1, y), point(x, y + 1), point(x + 1, y + 1)];
+            let [red, green, blue] = [0, 1, 2].map(|part| four.iter().map(|point| point[part]).sum::<i32>() / 4);
+            out.push((((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128) as u8);
+            out.push((((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128) as u8);
+        }
+    }
+    Yuv { width, height, data: out }
+}
+
+/// A screen, copied into a smaller picture again and again.
+struct Screen {
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+    before: HGDIOBJ,
+    points: *const u8,
+    /// Where it lies among all screens.
+    area: RECT,
+    size: (u32, u32),
+}
+
+impl Screen {
+    unsafe fn new() -> Result<Self> {
+        unsafe {
+            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let area = info.rcMonitor;
+            let size = fitted((area.right - area.left) as u32, (area.bottom - area.top) as u32, LONGEST_SCREEN);
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let header = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.0 as i32,
+                // Negative: the first row is the top one.
+                biHeight: -(size.1 as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            };
+            let mut points = std::ptr::null_mut();
+            let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
+            let bitmap = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut points, None, 0);
+            let bitmap = match bitmap {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    let _ = DeleteDC(memory);
+                    ReleaseDC(None, screen);
+                    return Err(error);
+                }
+            };
+            let before = SelectObject(memory, bitmap.into());
+            SetStretchBltMode(memory, HALFTONE);
+            Ok(Self { screen, memory, bitmap, before, points: points.cast(), area, size })
+        }
+    }
+
+    /// Nothing while Windows shows something no program may copy.
+    unsafe fn copy(&self) -> Option<Yuv> {
+        unsafe {
+            let (width, height) = (self.size.0 as i32, self.size.1 as i32);
+            let (wide, high) = (self.area.right - self.area.left, self.area.bottom - self.area.top);
+            let copied = StretchBlt(self.memory, 0, 0, width, height, Some(self.screen), self.area.left, self.area.top, wide, high, SRCCOPY);
+            if !copied.as_bool() {
+                return None;
+            }
+            let mut mouse = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut mouse).is_ok() && mouse.flags == CURSOR_SHOWING {
+                let at = (mouse.ptScreenPos.x - self.area.left, mouse.ptScreenPos.y - self.area.top);
+                let _ = DrawIconEx(self.memory, at.0 * width / wide, at.1 * height / high, mouse.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
+            }
+            let _ = GdiFlush();
+            let points = std::slice::from_raw_parts(self.points, width as usize * height as usize * 4);
+            Some(yuv_of(self.size.0, self.size.1, points))
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.memory, self.before);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.memory);
+            ReleaseDC(None, self.screen);
+        }
+    }
+}
+
 /// Where the pictures come from.
 enum Lens {
+    Screen(Screen),
     Camera { reader: IMFSourceReader, source: IMFMediaSource, size: (u32, u32) },
     /// A moving pattern, for tests: no camera is touched.
     Pattern { count: u32 },
@@ -358,6 +480,7 @@ impl Lens {
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Camera { size, .. } => *size,
+            Self::Screen(screen) => screen.size,
             Self::Pattern { .. } => (640, 360),
         }
     }
@@ -380,6 +503,10 @@ impl Lens {
                 data.truncate(Yuv::size(size.0, size.1));
                 Ok(Some(Yuv { width: size.0, height: size.1, data }))
             },
+            Self::Screen(screen) => {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(unsafe { screen.copy() })
+            }
             Self::Pattern { count } => {
                 std::thread::sleep(Duration::from_millis(33));
                 *count += 1;
@@ -407,8 +534,12 @@ fn unfit(width: u32, height: u32, rate: u32) -> u32 {
 
 /// The camera's shape, no larger than what is sent, with sides codecs like.
 fn sent_size(width: u32, height: u32) -> (u32, u32) {
+    fitted(width, height, LONGEST)
+}
+
+fn fitted(width: u32, height: u32, most: u32) -> (u32, u32) {
     let longest = width.max(height).max(1);
-    let side = |length: u32| (length * LONGEST.min(longest) / longest).max(16) & !1;
+    let side = |length: u32| (length * most.min(longest) / longest).max(16) & !1;
     (side(width), side(height))
 }
 
@@ -439,7 +570,7 @@ impl Camera {
     /// `sent` gets each packed picture with when it was taken; `mirror` shows
     /// the user what they look like. `problem` is told why it cannot be used.
     pub fn start(
-        made_up: bool,
+        view: View,
         mut sent: impl FnMut(Vec<u8>, Duration) + Send + 'static,
         mut mirror: impl FnMut(Picture) + Send + 'static,
         problem: impl FnOnce(String) + Send + 'static,
@@ -452,8 +583,11 @@ impl Camera {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                 return;
             }
-            if let Err(error) = film(made_up, &stopped, &wanted, &rate, &mut sent, &mut mirror) {
-                problem(explain(&error));
+            if let Err(error) = film(view, &stopped, &wanted, &rate, &mut sent, &mut mirror) {
+                problem(match view {
+                    View::Screen => format!("The screen could not be shown: {}", error.message()),
+                    _ => explain(&error),
+                });
             }
             CoUninitialize();
         })?;
@@ -480,7 +614,7 @@ impl Drop for Camera {
 }
 
 unsafe fn film(
-    made_up: bool,
+    view: View,
     stop: &AtomicBool,
     whole: &AtomicBool,
     bitrate: &AtomicU32,
@@ -489,10 +623,16 @@ unsafe fn film(
 ) -> Result<()> {
     unsafe {
         let _session = Session::start()?;
-        let mut lens = if made_up { Lens::Pattern { count: 0 } } else { Lens::camera()? };
+        let mut lens = match view {
+            View::Camera => Lens::camera()?,
+            View::Screen => Lens::Screen(Screen::new()?),
+            View::Pattern => Lens::Pattern { count: 0 },
+        };
+        // Letters need more than faces do.
+        let more = if view == View::Screen { 2 } else { 1 };
         let (width, height) = lens.size();
         let mut rate = bitrate.load(Ordering::Relaxed);
-        let mut encoder = Encoder::new(width, height, rate)?;
+        let mut encoder = Encoder::new(width, height, rate * more)?;
         let started = Instant::now();
         let step = Duration::from_secs(1) / RATE;
         let mut due = Duration::ZERO;
@@ -508,12 +648,12 @@ unsafe fn film(
             let wanted = bitrate.load(Ordering::Relaxed);
             if wanted != rate {
                 rate = wanted;
-                encoder.set_bitrate(rate)?;
+                encoder.set_bitrate(rate * more)?;
             }
             if let Some(data) = encoder.encode(&picture, time, whole.swap(false, Ordering::Relaxed))? {
                 sent(data, time);
             }
-            mirror(picture.picture(0, 2, true));
+            mirror(if view == View::Screen { picture.picture(0, 4, false) } else { picture.picture(0, 2, true) });
         }
         Ok(())
     }
@@ -545,6 +685,51 @@ pub struct Received {
     pub data: Vec<u8>,
     /// Quarter turns clockwise that make it upright.
     pub turns: u8,
+}
+
+/// Like [`watch`] for a call of several people: each one's pictures are
+/// unpacked on their own, for up to [`MOST_SEEN`] of them.
+pub fn watch_each(
+    mut next: impl FnMut() -> Option<(Option<String>, Received)> + Send + 'static,
+    shown: impl Fn(Option<String>, Picture) + Clone + Send + 'static,
+    lost: impl Fn() + Clone + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name("call-pictures".into()).spawn(move || {
+        let mut people: Vec<(Option<String>, SyncSender<Received>, Arc<AtomicU32>)> = Vec::new();
+        while let Some((who, part)) = next() {
+            let at = match people.iter().position(|(known, ..)| *known == who) {
+                Some(at) => at,
+                None if people.len() >= MOST_SEEN => continue,
+                None => {
+                    let (sender, parts) = std::sync::mpsc::sync_channel::<Received>(30);
+                    let waiting = Arc::new(AtomicU32::new(0));
+                    let (taken, left) = (waiting.clone(), waiting.clone());
+                    let (shown, name) = (shown.clone(), who.clone());
+                    let started = watch(
+                        move || {
+                            let part = parts.recv().ok()?;
+                            taken.fetch_sub(1, Ordering::Relaxed);
+                            Some(part)
+                        },
+                        move || left.load(Ordering::Relaxed) > 0,
+                        move |picture| shown(name.clone(), picture),
+                        lost.clone(),
+                    );
+                    if started.is_err() {
+                        continue;
+                    }
+                    people.push((who, sender, waiting));
+                    people.len() - 1
+                }
+            };
+            let (_, sender, waiting) = &people[at];
+            waiting.fetch_add(1, Ordering::Relaxed);
+            if sender.try_send(part).is_err() {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+                lost();
+            }
+        }
+    })
 }
 
 /// Unpacks the other side's pictures on a thread of its own, until `next`
@@ -734,7 +919,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         let (mirrored, mirror) = std::sync::mpsc::channel();
         let camera = Camera::start(
-            true,
+            View::Pattern,
             move |data, time| {
                 let _ = send.send((data, time));
             },
@@ -751,6 +936,51 @@ mod tests {
         assert!(took >= 850, "about 15 a second: 15 in {took} ms");
         assert!(is_start(&first[0].0));
         assert_eq!(mirror.recv().unwrap(), (320, 180));
+    }
+
+    #[test]
+    fn the_screen_is_copied_with_its_colours() {
+        let dots: Vec<u8> = (0..4 * 4).flat_map(|at| if at % 4 < 2 { [20, 40, 220, 255] } else { [230, 230, 230, 255] }).collect();
+        let back = yuv_of(4, 4, &dots).picture(0, 1, false);
+        let worst = dots.iter().zip(&back.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 6, "off by {worst}");
+        assert_eq!(fitted(3840, 2160, LONGEST_SCREEN), (1280, 720));
+        assert_eq!(fitted(1080, 1920, LONGEST_SCREEN), (720, 1280));
+        unsafe {
+            let screen = Screen::new().unwrap();
+            if let Some(copy) = screen.copy() {
+                assert_eq!((copy.width, copy.height), screen.size);
+            }
+        }
+    }
+
+    #[test]
+    fn several_people_are_unpacked_apart() {
+        let (send, receive) = std::sync::mpsc::channel::<(Option<String>, Received)>();
+        let (tell, told) = std::sync::mpsc::channel();
+        watch_each(
+            move || receive.recv().ok(),
+            move |who, picture| {
+                let _ = tell.send((who, picture.width));
+            },
+            || {},
+        )
+        .unwrap();
+        in_com(|| {
+            for (who, width, height) in [("a", 640, 360), ("b", 320, 240)] {
+                let mut encoder = Encoder::new(width, height, BITRATES[0]).unwrap();
+                for count in 0..6u32 {
+                    let time = Duration::from_millis(u64::from(count) * 1_000 / 15);
+                    let data = encoder.encode(&pattern(width, height, count), time, false).unwrap().unwrap();
+                    send.send((Some(who.into()), Received { data, turns: 0 })).unwrap();
+                }
+            }
+        });
+        drop(send);
+        let seen: Vec<_> = told.iter().collect();
+        for one in [(Some("a".to_owned()), 640), (Some("b".to_owned()), 320)] {
+            assert!(seen.contains(&one), "{seen:?}");
+        }
     }
 
     #[test]

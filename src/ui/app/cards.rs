@@ -3,6 +3,7 @@
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows::core::Result;
 
+use super::super::settings::Switch;
 use super::actions::ATTACHED;
 use super::{App, Event, LINK_TIMER};
 use crate::link::{Card, Command};
@@ -28,6 +29,9 @@ impl App {
     }
 
     pub(super) fn ask_for_card(&mut self) {
+        if !self.settings.is_on(Switch::Previews) {
+            return;
+        }
         if let Some(address) = self.linked.clone().filter(|address| self.card_closed.as_ref() != Some(address)) {
             self.tell(Command::Preview { address });
         }

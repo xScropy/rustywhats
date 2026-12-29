@@ -129,6 +129,18 @@ impl Store {
             .exists(params![chat_id, remote_id])
     }
 
+    /// Notes that someone put a status of yours into their own.
+    pub fn note_reshare(&mut self, remote_id: &str, person: &str, time: i64) -> Result<()> {
+        let person = canonical(&self.connection, person)?;
+        self.connection.execute(
+            "INSERT OR IGNORE INTO reshares (chat_id, remote_id, person, time)
+             SELECT m.chat_id, m.remote_id, ?3, ?4 FROM messages m JOIN chats c ON c.id = m.chat_id
+             WHERE c.jid = ?1 AND m.remote_id = ?2 AND m.outgoing = 1",
+            params![CHAT, remote_id, person, time],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_seen(&mut self, message_id: i64) -> Result<()> {
         self.connection.execute(
             "UPDATE messages SET status = ?2 WHERE id = ?1 AND outgoing = 0",
@@ -153,7 +165,7 @@ impl Store {
                 transaction.execute("DELETE FROM messages_search WHERE rowid = ?1", [id])?;
                 files.extend(file);
             }
-            for table in ["reactions", "receipts"] {
+            for table in ["reactions", "receipts", "reshares"] {
                 transaction.execute(
                     &format!(
                         "DELETE FROM {table} WHERE chat_id = ?1 AND remote_id NOT IN

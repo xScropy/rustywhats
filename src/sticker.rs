@@ -13,6 +13,8 @@ pub const SIDE: u32 = 512;
 const LARGEST_FILE: usize = 100_000;
 const LARGEST_SIDE: u32 = 4_096;
 const MOST_FRAMES: usize = 150;
+/// WhatsApp's limit for one that moves.
+const LARGEST_MOVING: usize = 500_000;
 
 /// A picture as premultiplied BGRA rows.
 #[derive(Debug)]
@@ -29,6 +31,11 @@ pub struct Frame {
 
 pub fn is_webp(data: &[u8]) -> bool {
     data.len() > 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP"
+}
+
+/// Whether a sticker says that it moves.
+pub fn moves(data: &[u8]) -> bool {
+    is_webp(data) && data.get(12..16) == Some(b"VP8X") && data.get(20).is_some_and(|flags| flags & 0b10 != 0)
 }
 
 fn open(data: &[u8]) -> Option<WebPDecoder<Cursor<&[u8]>>> {
@@ -90,7 +97,7 @@ fn premultiplied(raw: &[u8], alpha: bool) -> Vec<u8> {
 }
 
 /// Averages blocks of pixels, which is smooth and quick enough here.
-fn shrink(picture: Picture, longest: u32) -> Picture {
+pub fn shrink(picture: Picture, longest: u32) -> Picture {
     let largest = picture.width.max(picture.height);
     if largest <= longest {
         return picture;
@@ -120,6 +127,35 @@ fn shrink(picture: Picture, longest: u32) -> Picture {
 
 /// Makes a sticker file from a picture: centred on a clear square.
 pub fn make(picture: Picture) -> Option<Vec<u8>> {
+    let square = centred(picture);
+    [85.0, 70.0, 50.0, 30.0, 15.0].into_iter().find_map(|quality| {
+        let file = encode(&square, quality)?;
+        (file.len() <= LARGEST_FILE).then_some(file)
+    })
+}
+
+/// Makes a moving sticker, each picture shown for so long. A long one loses
+/// first quality, then every other picture, until it is small enough.
+pub fn make_moving(pictures: Vec<Picture>, milliseconds: u32) -> Option<Vec<u8>> {
+    let mut squares: Vec<Vec<u8>> = pictures.into_iter().map(centred).collect();
+    let mut milliseconds = milliseconds;
+    while squares.len() > 1 {
+        for quality in [60.0, 35.0, 15.0] {
+            let stills = squares.iter().map(|square| encode(square, quality)).collect::<Option<Vec<_>>>()?;
+            let file = animate(&stills, milliseconds);
+            if file.len() <= LARGEST_MOVING {
+                return Some(file);
+            }
+        }
+        squares = squares.into_iter().step_by(2).collect();
+        milliseconds *= 2;
+    }
+    None
+}
+
+/// In the middle of a clear square, with colours not multiplied by alpha, as
+/// the encoder wants them.
+fn centred(picture: Picture) -> Vec<u8> {
     let picture = shrink(picture, SIDE);
     let (left, top) = ((SIDE - picture.width) / 2, (SIDE - picture.height) / 2);
     let mut square = vec![0u8; (SIDE * SIDE * 4) as usize];
@@ -139,10 +175,7 @@ pub fn make(picture: Picture) -> Option<Vec<u8>> {
             square[to + 3] = alpha;
         }
     }
-    [85.0, 70.0, 50.0, 30.0, 15.0].into_iter().find_map(|quality| {
-        let file = encode(&square, quality)?;
-        (file.len() <= LARGEST_FILE).then_some(file)
-    })
+    square
 }
 
 fn encode(square: &[u8], quality: f32) -> Option<Vec<u8>> {
@@ -159,8 +192,7 @@ fn encode(square: &[u8], quality: f32) -> Option<Vec<u8>> {
     }
 }
 
-/// Joins stickers into a short animation, for tests.
-#[doc(hidden)]
+/// Joins stickers into an animation.
 pub fn animate(stills: &[Vec<u8>], milliseconds: u32) -> Vec<u8> {
     let mut chunks = Vec::new();
     let mut add = |name: &[u8; 4], data: &[u8]| {
@@ -249,6 +281,23 @@ mod tests {
             let shown = pixel(&frame.picture, 75, 75);
             assert!(shown.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 12), "{shown:?} for {color:?}");
         }
+    }
+
+    #[test]
+    fn many_noisy_pictures_become_one_moving_sticker_that_fits() {
+        let mut seed = 9u32;
+        let mut noise = || {
+            let data = (0..200 * 200).flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]
+            });
+            Picture { width: 200, height: 200, data: data.collect() }
+        };
+        let file = make_moving((0..8).map(|_| noise()).collect(), 100).unwrap();
+        assert!(file.len() <= LARGEST_MOVING);
+        let length: u32 = frames(&file, 60, 1 << 24).unwrap().iter().map(|frame| frame.milliseconds).sum();
+        assert_eq!(length, 800);
+        assert!(moves(&file) && !moves(&make(plain(9, 9, [1, 1, 1, 255])).unwrap()));
     }
 
     #[test]

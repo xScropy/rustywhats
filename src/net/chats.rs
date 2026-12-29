@@ -3,10 +3,11 @@
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::presence::ChatActivity;
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{AppStateResyncMode, Jid, WAPatchName, schemas};
+use whatsapp_rust::wacore_binary::JidExt;
+use whatsapp_rust::{AppStateResyncMode, ClearChatOptions, Jid, MessageId, TextStatusExpiry, WAPatchName, message_range, schemas};
 
 use super::session::{Shared, now};
-use crate::link::Update;
+use crate::link::{AccountChange, Update};
 use crate::store::chats::{ChatChange, MOST_PINNED};
 
 /// Set once the choices made before RustyWhats knew of them have been read.
@@ -33,6 +34,40 @@ pub(super) async fn change(shared: &Shared, client: &Client, chat_id: i64, chang
         ChatChange::MutedUntil(i64::MAX) => chats.mute_chat(&jid).await,
         ChatChange::MutedUntil(time) => chats.mute_chat_until(&jid, time.saturating_mul(1000)).await,
         ChatChange::Unread(unread) => chats.mark_chat_as_read(&jid, !unread, None).await,
+        ChatChange::Lasts(seconds) => {
+            let done = match jid.is_group() {
+                true => client.groups().set_ephemeral(&jid, seconds).await.is_ok(),
+                false => client.set_chat_disappearing_timer(jid.clone(), seconds).await.is_ok(),
+            };
+            if !done {
+                return Err("WhatsApp did not take the change. In some groups only admins can.".into());
+            }
+            Ok(())
+        }
+        ChatChange::Clear | ChatChange::Delete => {
+            let whole = change == ChatChange::Delete;
+            let newest = shared.store(move |store| store.newest_target(chat_id)).await?;
+            // The phone deletes up to this message, not what came later.
+            let range = newest.and_then(|newest| {
+                let sender = if newest.outgoing { None } else { newest.sender.parse::<Jid>().ok() };
+                let id = MessageId::try_from(newest.remote_id).ok()?;
+                let last = MessageRef::new(&jid, id, sender.as_ref(), newest.outgoing).ok()?;
+                Some(message_range(newest.time, None, [(last, newest.time)]))
+            });
+            let done = match whole {
+                true => chats.delete_chat(&jid, false, range).await,
+                false => chats.clear_chat_with_options(&jid, ClearChatOptions::default(), range).await,
+            };
+            if done.is_err() {
+                return Err("WhatsApp did not take the change, so nothing was deleted.".into());
+            }
+            let (files, media) = (shared.store(move |store| store.empty_chat(chat_id, whole)).await?, shared.media.clone());
+            // Only copies RustyWhats made itself; never a file you picked.
+            for file in files.iter().map(std::path::Path::new).filter(|file| file.starts_with(&media)) {
+                let _ = std::fs::remove_file(file);
+            }
+            return Ok(());
+        }
         ChatChange::Favorite(on) => return favorite(shared, client, chat_id, on).await,
         ChatChange::Blocked(on) => {
             let blocking = client.blocking();
@@ -49,6 +84,55 @@ pub(super) async fn change(shared: &Shared, client: &Client, chat_id: i64, chang
         return Err("WhatsApp did not take the change. Try again.".into());
     }
     shared.store(move |store| store.change_chat(chat_id, change)).await
+}
+
+/// Changes something for the whole account, then keeps it here.
+pub(super) async fn account(shared: &Shared, client: &Client, change: AccountChange) -> Result<(), String> {
+    if !client.is_logged_in() {
+        return Err("Not connected. Try again in a moment.".into());
+    }
+    let settings = client.app_state_settings();
+    let (done, name, value) = match change {
+        AccountChange::Previews(on) => (settings.set_link_previews_disabled(!on).await.is_ok(), PREVIEWS, flag(on)),
+        AccountChange::KeepArchived(on) => (settings.set_keep_chats_archived(on).await.is_ok(), KEEP_ARCHIVED, flag(on)),
+        AccountChange::Lasts(seconds) => (client.set_default_disappearing_mode(seconds).await.is_ok(), "account.lasts", seconds.to_string()),
+        AccountChange::Note(text) => {
+            let day = std::time::Duration::from_secs(86_400);
+            let done = match text.is_empty() {
+                true => client.profile().clear_text_status().await.is_ok(),
+                false => client.profile().set_text_status(&text, None, TextStatusExpiry::After(day)).await.is_ok(),
+            };
+            (done, "account.note", text)
+        }
+    };
+    if done {
+        shared.store(move |store| store.set_setting(name, &value)).await?;
+    }
+    // Also after a refusal, so the switch goes back.
+    (shared.notify)(Update::Settings);
+    if done { Ok(()) } else { Err("WhatsApp did not take the change. Try again.".into()) }
+}
+
+const PREVIEWS: &str = "account.previews";
+const KEEP_ARCHIVED: &str = "account.keep_archived";
+
+fn flag(on: bool) -> String {
+    String::from(if on { "1" } else { "0" })
+}
+
+/// The same choices, made on your phone.
+pub(super) async fn account_changed(shared: &Shared, previews: Option<bool>, keep_archived: Option<bool>) {
+    let kept = shared.store(move |store| {
+        for (name, on) in [(PREVIEWS, previews), (KEEP_ARCHIVED, keep_archived)] {
+            if let Some(on) = on {
+                store.set_setting(name, &flag(on))?;
+            }
+        }
+        Ok(())
+    });
+    if kept.await.is_ok() {
+        (shared.notify)(Update::Settings);
+    }
 }
 
 /// Favourites are sent as a whole list, so it must be known first: sending

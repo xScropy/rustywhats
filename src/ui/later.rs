@@ -13,6 +13,8 @@ pub enum Press {
     Close,
     /// Moves one part of the time: 0 the day, 1 the hour, 2 the minute.
     Turn(usize, i64),
+    /// Every so many days; 0 for once.
+    Repeat(i64),
     Schedule,
     Remove(i64),
     SendNow(i64),
@@ -25,6 +27,7 @@ pub struct LaterPage {
     pub text: String,
     day: i64,
     minute: i64,
+    pub repeat: i64,
     pub items: Vec<Later>,
     scroll: f32,
 }
@@ -55,15 +58,24 @@ fn arrow(part: Rect, up: bool) -> Rect {
     Rect { x: if up { part.x + part.width - 36.0 } else { part.x }, width: 36.0, ..part }
 }
 
+/// How often: once, every day, every week.
+const REPEATS: [(i64, &str); 3] = [(0, "Once"), (1, "Every day"), (7, "Every week")];
+
+fn repeat_place(area: Rect, at: usize) -> Rect {
+    let column = column(area);
+    let width = (column.width - 16.0) / 3.0;
+    Rect { x: column.x + at as f32 * (width + 8.0), y: area.y + TOP + 128.0, width, height: 36.0 }
+}
+
 fn schedule_button(area: Rect) -> Rect {
-    Rect { y: area.y + TOP + 130.0, height: 46.0, ..column(area) }
+    Rect { y: area.y + TOP + 174.0, height: 46.0, ..column(area) }
 }
 
 impl LaterPage {
     /// Starts at the next full hour.
     pub fn new(chat_id: i64, chat: String, text: String, now: i64) -> Self {
         let minute = (clock::local(now).minute_of_day() / 60 + 1) * 60;
-        Self { chat_id, chat, text, day: minute / DAY, minute: minute % DAY, items: Vec::new(), scroll: 0.0 }
+        Self { chat_id, chat, text, day: minute / DAY, minute: minute % DAY, repeat: 0, items: Vec::new(), scroll: 0.0 }
     }
 
     pub fn turn(&mut self, part: usize, by: i64) {
@@ -79,7 +91,7 @@ impl LaterPage {
     }
 
     fn list(&self, area: Rect) -> Rect {
-        let top = if self.text.is_empty() { TOP } else { TOP + 200.0 };
+        let top = if self.text.is_empty() { TOP } else { TOP + 244.0 };
         Rect { y: area.y + top, height: (area.height - top).max(0.0), ..column(area) }
     }
 
@@ -120,6 +132,9 @@ impl LaterPage {
                         return Some(Press::Turn(index, by));
                     }
                 }
+            }
+            if let Some((_, (days, _))) = REPEATS.iter().enumerate().find(|(at, _)| repeat_place(area, *at).contains(x, y)) {
+                return Some(Press::Repeat(*days));
             }
             if schedule_button(area).contains(x, y) {
                 return Some(Press::Schedule);
@@ -166,6 +181,13 @@ impl LaterPage {
                 let label = engine.label(text, Style::Body, place.width - 74.0)?;
                 label.draw(target, place.x + (place.width - label.width) / 2.0, place.y + 12.0, &ink);
             }
+            for (at, (days, name)) in REPEATS.into_iter().enumerate() {
+                let (place, on) = (repeat_place(area, at), days == self.repeat);
+                canvas.fill_rounded(place, 10.0, if on { theme.accent } else { theme.panel })?;
+                let label = engine.label(name, Style::Small, place.width)?;
+                let tone = canvas.brush(if on { theme.on_accent } else { theme.ink })?;
+                label.draw(target, place.x + (place.width - label.width) / 2.0, place.y + 9.0, &tone);
+            }
             let ready = self.time(now) > now;
             let button = schedule_button(area);
             canvas.fill_rounded(button, 12.0, if ready { theme.accent } else { theme.selected })?;
@@ -211,6 +233,8 @@ impl LaterPage {
 fn describe(item: &Later, now: i64) -> &'static str {
     match item.plan {
         Plan::New => "Getting ready…",
+        Plan::Here if item.repeat == 1 => "Every day, while this computer and RustyWhats are on",
+        Plan::Here if item.repeat > 1 => "Every week, while this computer and RustyWhats are on",
         Plan::Here => "RustyWhats sends it: keep this computer and RustyWhats on",
         Plan::WhatsApp if item.send_at > now => "WhatsApp sends it, even with this computer off",
         Plan::WhatsApp => "Waiting for WhatsApp to say it was sent",
@@ -228,6 +252,7 @@ mod tests {
 
     fn item(id: i64, plan: Plan) -> Later {
         Later {
+            repeat: 0,
             id,
             chat_id: 1,
             jid: String::new(),

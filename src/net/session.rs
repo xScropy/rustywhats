@@ -27,8 +27,9 @@ use whatsapp_rust::{
 use super::convert;
 use super::diary::Diary;
 use super::files::{self, Problem};
-use super::{calls, chats, groups, later, polls, statuses};
-use crate::link::{Activity, Reply, Command, Notify, Post, State, Sticker, Update};
+use super::call_video::Ask;
+use super::{calls, chats, community, groups, labels, later, polls, statuses};
+use crate::link::{Activity, Reply, Command, Notify, Post, State, Sticker, Update, LOOKS, SAVE_FOLDER};
 use crate::store::sync::ChatState;
 use crate::text::parts;
 use crate::store::people::Picture;
@@ -46,7 +47,9 @@ pub(super) struct Shared {
     pub(super) diary: Diary,
     active: AtomicBool,
     /// Where received and recorded files are kept.
-    media: PathBuf,
+    pub(super) media: PathBuf,
+    /// Downloads and uploads the user has stopped.
+    stopped: files::Stopped,
     pub(super) call: std::sync::Mutex<Option<calls::Live>>,
     /// This account's addresses.
     own: std::sync::Mutex<Vec<String>>,
@@ -143,6 +146,7 @@ pub async fn run(
         diary: Diary::open(&folder),
         active: AtomicBool::new(false),
         media: folder.join("media"),
+        stopped: Default::default(),
         call: std::sync::Mutex::default(),
         own: std::sync::Mutex::default(),
         pictures: std::sync::Mutex::default(),
@@ -447,8 +451,30 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
                 }
             });
         }
-        Command::Camera(on) => calls::camera(shared, on),
-        Command::TurnPicture => calls::turn(shared),
+        Command::Camera(on) => calls::ask(shared, Ask::Camera(on)),
+        Command::Screen(on) => calls::ask(shared, Ask::Screen(on)),
+        Command::TurnPicture => calls::ask(shared, Ask::Turn),
+        command @ (Command::CallMany { .. }
+        | Command::CallMore { .. }
+        | Command::NewCallLink { .. }
+        | Command::LookAtCall { .. }
+        | Command::JoinCall(_)
+        | Command::Hand(_)
+        | Command::Admit { .. }) => {
+            let (shared, client) = (shared.clone(), client.clone());
+            tokio::spawn(async move {
+                let done = match command {
+                    Command::CallMany { people, video } => calls::place_many(&shared, &client, people, video).await,
+                    Command::NewCallLink { video } => calls::new_link(&shared, &client, video).await,
+                    Command::LookAtCall { address, video } => calls::look(&shared, &client, address, video).await,
+                    Command::JoinCall(invite) => calls::join(&shared, &client, invite).await,
+                    command => calls::in_crowd(&shared, command).await,
+                };
+                if let Err(reason) = done {
+                    (shared.notify)(Update::Notice(reason));
+                }
+            });
+        }
         Command::Answer { id, video } => {
             let (shared, client) = (shared.clone(), client.clone());
             tokio::spawn(async move {
@@ -492,17 +518,24 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
             }
             shared.pictures_wanted.notify_one();
         }
+        Command::StopMoving { message_id } => {
+            if let Ok(mut stopped) = shared.stopped.lock() {
+                stopped.insert(message_id);
+            }
+        }
         Command::Fetch { message_id, asked } => {
             let (shared, client) = (shared.clone(), client.clone());
             tokio::spawn(async move {
                 let gone_then = if asked { Gone::AskPhone } else { Gone::Accept };
                 match fetch(&shared, &client, message_id, gone_then).await {
                     Ok(path) => {
+                        (shared.notify)(Update::MoveEnded { message_id, problem: None });
                         (shared.notify)(Update::File { message_id, path });
                         shared.changed();
                     }
                     Err(reason) => {
                         shared.diary.note(format_args!("file not downloaded"));
+                        (shared.notify)(Update::MoveEnded { message_id, problem: Some(reason.clone()) });
                         (shared.notify)(Update::NoFile { message_id, reason });
                     }
                 }
@@ -539,6 +572,31 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
                 shared.changed();
             });
         }
+        Command::NewGroup { .. }
+        | Command::Invite { .. }
+        | Command::Join { .. }
+        | Command::Requests { .. }
+        | Command::Account(_)
+        | Command::Report { .. } => {
+            let (shared, client) = (shared.clone(), client.clone());
+            tokio::spawn(async move {
+                let done = match command {
+                    Command::NewGroup { name, people } => groups::create(&shared, &client, name, people).await,
+                    Command::Invite { code } => groups::look(&shared, &client, code).await,
+                    Command::Join { code } => groups::join(&shared, &client, code).await,
+                    Command::Account(change) => chats::account(&shared, &client, change).await,
+                    Command::Report { message_id } => report(&shared, &client, message_id).await,
+                    Command::Requests { chat_id } => {
+                        groups::requests(&shared, &client, chat_id).await;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(reason) = done {
+                    (shared.notify)(Update::Notice(reason));
+                }
+            });
+        }
         Command::SaveContact { jid, name } => {
             let (shared, client) = (shared.clone(), client.clone());
             tokio::spawn(async move {
@@ -548,7 +606,36 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
                 shared.changed();
             });
         }
-        Command::Poll { chat_id, question, answers, most } => {
+        Command::Cards { chat_id, cards } => send_part(shared, client, chat_id, Kind::Contact, convert::cards(&cards)).await,
+        Command::Place { chat_id, latitude, longitude } => {
+            send_part(shared, client, chat_id, Kind::Location, convert::place(latitude, longitude)).await;
+        }
+        Command::Event { chat_id, event } => send_part(shared, client, chat_id, Kind::Event, convert::event(&event)).await,
+        command @ (Command::Label(_)
+        | Command::Communities
+        | Command::Community(_)
+        | Command::Comment { .. }
+        | Command::Look { .. }) => {
+            let (shared, client) = (shared.clone(), client.clone());
+            tokio::spawn(async move {
+                let done = match command {
+                    Command::Label(change) => labels::change(&shared, &client, change).await,
+                    Command::Community(change) => community::change(&shared, &client, change).await,
+                    Command::Comment { message_id, text } => community::comment(&shared, &client, message_id, text).await,
+                    Command::Look { chat_id, look } => {
+                        let look = look.and_then(|at| LOOKS.get(at)).map(|(id, _, color)| (*id, *color));
+                        community::look(&shared, &client, chat_id, look).await
+                    }
+                    _ => community::load(&shared, &client).await,
+                };
+                if let Err(reason) = done {
+                    (shared.notify)(Update::Notice(reason));
+                }
+                shared.changed();
+            });
+        }
+        Command::Poll { chat_id, question, answers, most, right } => {
+            let extra = right.map_or_else(|| parts::poll_text(most, &answers), |right| parts::quiz_text(right, &answers));
             let message = NewMessage {
                 chat_id,
                 sender: "me".into(),
@@ -556,8 +643,8 @@ async fn run_command(shared: &Arc<Shared>, client: &Arc<Client>, command: Comman
                 time: now(),
                 outgoing: true,
                 kind: Kind::Poll,
-                payload: Some(convert::poll(&question, &answers, most).encode_to_vec()),
-                media: Media { extra: parts::poll_text(most, &answers), ..Default::default() },
+                payload: Some(convert::poll(&question, &answers, most, right).encode_to_vec()),
+                media: Media { extra, ..Default::default() },
                 text: question,
                 ..Default::default()
             };
@@ -845,7 +932,10 @@ async fn send_sticker(
     reply_to: Option<Reply>,
 ) -> Result<(), String> {
     let (payload, path) = match sticker {
-        Sticker::New { path } => (convert::sticker(), Some(path)),
+        Sticker::New { path } => {
+            let moves = std::fs::read(&path).is_ok_and(|file| crate::sticker::moves(&file));
+            (convert::sticker(moves), Some(path))
+        }
         Sticker::Again { message_id } => {
             let target = shared.store(move |store| store.target(message_id)).await?;
             let again = target.payload.as_deref().and_then(convert::decode).as_ref().and_then(convert::sticker_again);
@@ -899,7 +989,7 @@ async fn forward(shared: &Shared, client: &Client, message_id: i64, chats: Vec<i
         let kept = fresh.as_deref().or(target.payload.as_deref()).and_then(convert::decode);
         fresh = kept.map(|message| {
             let mut message = convert::as_new(&message);
-            if kind == Kind::Poll {
+            if matches!(kind, Kind::Poll | Kind::Event) {
                 convert::new_secret(&mut message);
             }
             message.encode_to_vec()
@@ -1034,6 +1124,15 @@ async fn change_message(shared: &Shared, client: &Client, command: Command) -> R
     Ok(())
 }
 
+async fn report(shared: &Shared, client: &Client, message_id: i64) -> Result<(), String> {
+    let target = shared.store(move |store| store.target(message_id)).await?;
+    let refused = "The admins of this group take no reports.";
+    let chat: Jid = target.chat.parse().map_err(|_| refused)?;
+    client.groups().report_messages_to_admins(&chat, &[target.remote_id]).await.map_err(|_| refused)?;
+    (shared.notify)(Update::Notice("The admins were told about this message.".into()));
+    Ok(())
+}
+
 fn apply(store: &mut Store, changes: &[convert::Change]) -> store::Result<()> {
     use convert::Change::*;
     for change in changes {
@@ -1041,11 +1140,29 @@ fn apply(store: &mut Store, changes: &[convert::Change]) -> store::Result<()> {
             React { chat, remote_id, sender, emoji, time } => store.react(chat, remote_id, sender, emoji, *time)?,
             Pin { chat, remote_id, until } => store.pin_message(chat, remote_id, *until > 0, *until)?,
             Lasts { chat, seconds } => store.set_lasts(chat, *seconds)?,
+            Reshare { remote_id, sender, time } => store.note_reshare(remote_id, sender, *time)?,
             Edit { chat, remote_id, sender, text } => drop(store.edit(chat, remote_id, sender, text)?),
             Revoke { chat, remote_id, sender } => drop(store.revoke(chat, remote_id, sender)?),
         }
     }
     Ok(())
+}
+
+/// Queues something that has no file.
+async fn send_part(shared: &Shared, client: &Client, chat_id: i64, kind: Kind, part: wa::Message) {
+    let message = NewMessage {
+        chat_id,
+        sender: "me".into(),
+        remote_id: client.generate_message_id().to_string(),
+        time: now(),
+        outgoing: true,
+        kind,
+        text: convert::words(&part),
+        media: convert::details(&part).1,
+        payload: Some(part.encode_to_vec()),
+        ..Default::default()
+    };
+    queue(shared, message).await;
 }
 
 async fn queue(shared: &Shared, mut message: NewMessage) {
@@ -1095,8 +1212,28 @@ async fn fetch(shared: &Shared, client: &Client, message_id: i64, gone_then: Gon
     } else {
         ".mp4".into()
     };
-    let path = shared.media.join(format!("{message_id}{extension}"));
-    if let Err(reason) = files::download(client, &message, &path).await {
+    let mut path = shared.media.join(format!("{message_id}{extension}"));
+    let is_shown = matches!(target.kind, Kind::Photo | Kind::Video | Kind::Audio | Kind::Voice | Kind::File);
+    if is_shown && target.kind != Kind::Voice {
+        // Stickers and voice notes are of no use outside.
+        let folder = shared.store(|store| store.setting(SAVE_FOLDER)).await?.filter(|folder| !folder.is_empty());
+        if let Some(folder) = folder {
+            let name = extension.strip_prefix('-').unwrap_or_default();
+            path = saved_path(&PathBuf::from(folder), target.kind, name, target.time, message_id);
+        }
+    }
+    if let Ok(mut stopped) = shared.stopped.lock() {
+        stopped.remove(&message_id);
+    }
+    let total = convert::details(&message).1.size;
+    let meter = || {
+        let (notify, stopped) = (shared.notify.clone(), shared.stopped.clone());
+        is_shown.then_some(files::Meter { message_id, up: false, total, notify, stopped })
+    };
+    if let Err(reason) = files::download(client, &message, &path, meter()).await {
+        if reason == files::STOPPED {
+            return Err(reason);
+        }
         if gone_then == Gone::Accept {
             return Err(reason);
         }
@@ -1104,13 +1241,35 @@ async fn fetch(shared: &Shared, client: &Client, message_id: i64, gone_then: Gon
             (shared.notify)(Update::Notice("Asking your phone for this older file. Keep it connected…".into()));
         }
         let message = upload_again(shared, client, &target, message).await?;
-        files::download(client, &message, &path).await?;
+        files::download(client, &message, &path, meter()).await?;
         let payload = message.encode_to_vec();
         let _ = shared.store(move |store| store.set_payload(message_id, &payload)).await;
     }
     let stored = path.to_string_lossy().into_owned();
     shared.store(move |store| store.set_file(message_id, &stored)).await?;
     Ok(path)
+}
+
+/// The place of a download in a folder the user looks into: named for people,
+/// and never over a file that is there.
+fn saved_path(folder: &std::path::Path, kind: Kind, name: &str, time: i64, message_id: i64) -> PathBuf {
+    let when = crate::ui::clock::local(time);
+    let ((year, month, day), minute) = (when.date(), when.minute_of_day());
+    let ending = match kind {
+        Kind::Photo => "jpg",
+        Kind::Video => "mp4",
+        _ => "ogg",
+    };
+    let name = match name {
+        "" => format!("WhatsApp {year}-{month:02}-{day:02} {:02}.{:02} {message_id}.{ending}", minute / 60, minute % 60),
+        name => name.to_owned(),
+    };
+    let path = folder.join(&name);
+    if !path.exists() {
+        return path;
+    }
+    let (stem, ending) = name.rsplit_once('.').map_or((name.as_str(), String::new()), |(stem, ending)| (stem, format!(".{ending}")));
+    folder.join(format!("{stem} ({message_id}){ending}"))
 }
 
 /// WhatsApp keeps files for some weeks only. The phone still has older ones
@@ -1153,7 +1312,7 @@ async fn open_once(shared: &Shared, client: &Client, message_id: i64) -> Result<
         "mp4"
     };
     let path = shared.media.join(format!("{}{message_id}.{ending}", crate::link::ONCE_FILE));
-    files::download(client, &message, &path).await?;
+    files::download(client, &message, &path, None).await?;
     shared.store(move |store| store.seen_once(message_id)).await?;
     if let (Ok(chat), Ok(remote_id)) = (target.chat.parse::<Jid>(), MessageId::try_from(target.remote_id)) {
         let sender = target.sender.parse::<Jid>().ok();
@@ -1173,7 +1332,7 @@ async fn fetch_sound(shared: &Shared, client: &Client, message_id: i64) -> Resul
     }
     let target = shared.store(move |store| store.target(message_id)).await?;
     let message = target.payload.as_deref().and_then(convert::decode).as_ref().and_then(convert::sticker_sound);
-    files::download(client, &message.ok_or("This sticker has no sound.")?, &path).await?;
+    files::download(client, &message.ok_or("This sticker has no sound.")?, &path, None).await?;
     Ok(path)
 }
 
@@ -1271,22 +1430,35 @@ async fn prepare(shared: &Shared, client: &Client, id: i64) -> Result<wa::Messag
         }));
     }
     let mut message = target.payload.as_deref().and_then(convert::decode).ok_or(Unsent::Never)?;
-    if target.kind == Kind::Poll {
+    if matches!(target.kind, Kind::Poll | Kind::Event) {
         let mut message = quote(message);
         if target.forwarded {
-            // A copy is a poll of its own, with its own secret for votes.
+            // A copy is a poll or event of its own, with its own secret for votes.
             convert::new_secret(&mut message);
             let payload = message.encode_to_vec();
             let _ = shared.store(move |store| store.set_payload(id, &payload)).await;
         }
         return Ok(message);
     }
-    if files::is_uploaded(&message) {
+    if matches!(target.kind, Kind::Contact | Kind::Location) || files::is_uploaded(&message) {
         return Ok(quote(message));
     }
     let kind = files::kind(&message).ok_or(Unsent::Never)?;
     let path = target.file.clone().ok_or(Unsent::Never)?;
-    let upload = files::upload(client, path.into(), kind, &shared.media).await.map_err(|problem| match problem {
+    if target.kind == Kind::Voice {
+        let path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || files::repair_voice(path.as_ref())).await;
+    }
+    let (notify, stopped) = (shared.notify.clone(), shared.stopped.clone());
+    let meter = files::Meter { message_id: id, up: true, total: 0, notify, stopped };
+    let upload = files::upload(client, path.into(), kind, &shared.media, meter).await;
+    let problem = match &upload {
+        Ok(_) => None,
+        Err(Problem::Later) => Some("Not sent yet. It will be tried again."),
+        Err(Problem::Never) => Some("Not sent"),
+    };
+    (shared.notify)(Update::MoveEnded { message_id: id, problem: problem.map(str::to_owned) });
+    let upload = upload.map_err(|problem| match problem {
         Problem::Later => Unsent::Later,
         Problem::Never => Unsent::Never,
     })?;
@@ -1481,7 +1653,7 @@ impl InboundDurabilityHook for Saver {
         let own = self.0.own();
         let aliases: Vec<_> =
             batch.iter().flat_map(|item| convert::source_aliases(&item.info.source)).collect();
-        let messages: Vec<_> = batch.iter().filter_map(|item| convert::live_message(item, &own)).collect();
+        let mut messages: Vec<_> = batch.iter().filter_map(|item| convert::live_message(item, &own)).collect();
         let changes: Vec<_> = batch.iter().filter_map(convert::live_change).collect();
         let sealed: Vec<_> = batch.iter().filter_map(later::sealed).collect();
         let has_votes = batch.iter().any(polls::is_vote);
@@ -1493,7 +1665,21 @@ impl InboundDurabilityHook for Saver {
             .0
             .store(move |store| {
                 store.learn_aliases(&aliases)?;
-                let news = store.save_with_news(&messages, now())?;
+                for message in &mut messages {
+                    // A comment only says which message it is about.
+                    if let Some(quote) = message.quote.as_mut().filter(|quote| quote.text.is_empty())
+                        && let Some(found) = store.quote_remote(&message.chat, &quote.remote_id)?
+                    {
+                        *quote = found;
+                    }
+                }
+                let mut news = store.save_with_news(&messages, now())?;
+                for change in &changes {
+                    // Asked before it is kept, to tell a new one from one repeated.
+                    if let convert::Change::React { chat, remote_id, sender, emoji, time } = change {
+                        news.extend(store.reaction_news(chat, remote_id, sender, emoji, *time, now())?);
+                    }
+                }
                 for message in messages.iter().filter(|message| message.media.lasts > 0) {
                     // It was turned on where RustyWhats was not told.
                     store.set_lasts(&message.chat, message.media.lasts)?;
@@ -1650,6 +1836,7 @@ async fn handle(shared: &Arc<Shared>, ending: &Ending, event: &Event, client: &A
                 tokio::spawn(async move {
                     load_favorites(&shared, &client).await;
                     chats::load(&shared, &client).await;
+                    labels::load(&shared, &client).await;
                     // What was asked for arrives through the events first.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     fetch_favorites(shared, client).await;
@@ -1764,6 +1951,14 @@ async fn handle(shared: &Arc<Shared>, ending: &Ending, event: &Event, client: &A
             let on = update.action.starred == Some(true);
             shared.store(move |store| store.star(&chat, &id, on)).await
         }
+        Event::DisableLinkPreviewsUpdate(update) => {
+            chats::account_changed(shared, Some(!update.previews_disabled), None).await;
+            return;
+        }
+        Event::UnarchiveChatsSettingUpdate(update) => {
+            chats::account_changed(shared, None, Some(!update.unarchive_chats)).await;
+            return;
+        }
         Event::FavoritesUpdate(update) => {
             let list: Vec<_> = update.action.favorites.iter().filter_map(|one| one.id.clone()).collect();
             shared.store(move |store| store.set_favorite_chats(&list)).await
@@ -1780,6 +1975,28 @@ async fn handle(shared: &Arc<Shared>, ending: &Ending, event: &Event, client: &A
         }
         Event::MarkChatAsReadUpdate(update) if update.action.read == Some(true) => {
             set_state(&update.jid, ChatState { unread: Some(0), ..Default::default() }).await
+        }
+        Event::LabelEditUpdate(update) => {
+            let update = update.clone();
+            shared.store(move |store| labels::edited(store, &update)).await
+        }
+        Event::LabelAssociationUpdate(update) => {
+            let (id, chat, on) = (update.label_id.clone(), update.chat_jid.to_non_ad_string(), update.action.labeled == Some(true));
+            shared.store(move |store| store.set_labelled(&id, &chat, "", on)).await
+        }
+        Event::MessageLabelAssociationUpdate(update) => {
+            let (id, chat, on) = (update.label_id.clone(), update.chat_jid.to_non_ad_string(), update.action.labeled == Some(true));
+            let message = update.message_id.clone();
+            shared.store(move |store| store.set_labelled(&id, &chat, &message, on)).await
+        }
+        Event::QuickReplyUpdate(update) => {
+            let update = update.clone();
+            shared.store(move |store| labels::reply_kept(store, &update)).await
+        }
+        Event::ChatThemeUpdate(update) => {
+            let chat = update.chat.to_non_ad_string();
+            let color = update.theme.as_ref().and_then(|theme| theme.color_scheme_id.as_deref()).and_then(community::named_color);
+            shared.store(move |store| store.set_look(&chat, color)).await
         }
         Event::PictureUpdate(update) => {
             let jid = update.jid.to_non_ad_string();

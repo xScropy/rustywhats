@@ -16,6 +16,7 @@ const LARGEST_PACKET: usize = 1_500;
 const LARGEST_FRAME: usize = RATE as usize * 120 / 1_000;
 const FRAMES_PER_PAGE: u64 = 50;
 const SERIAL: u32 = 1;
+const VENDOR: &[u8] = b"RustyWhats";
 
 struct Encoder(*mut OpusEncoder);
 // The pointer is owned by this value alone and Opus keeps no thread state.
@@ -89,8 +90,9 @@ impl<W: Write> VoiceWriter<W> {
         head.extend([0, 0, 0]);
         packets.write_packet(head, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
         let mut tags = b"OpusTags".to_vec();
-        tags.extend(6u32.to_le_bytes());
-        tags.extend(b"RustyWhats");
+        // A wrong length here makes phones refuse the whole file.
+        tags.extend((VENDOR.len() as u32).to_le_bytes());
+        tags.extend(VENDOR);
         tags.extend(0u32.to_le_bytes());
         packets.write_packet(tags, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
         Ok(Self { encoder, packets, delay: delay.into(), samples: 0, frames: 0, peaks: Vec::new(), held: None })
@@ -121,7 +123,10 @@ impl<W: Write> VoiceWriter<W> {
             false if self.frames.is_multiple_of(FRAMES_PER_PAGE) => PacketWriteEndInfo::EndPage,
             false => PacketWriteEndInfo::NormalPacket,
         };
-        self.packets.write_packet(packet, SERIAL, end, self.delay + self.samples)
+        // Pages count the sound they hold; only the end says how much of the
+        // last one is real, counted from after the encoder's delay.
+        let position = if last { self.delay + self.samples } else { self.samples };
+        self.packets.write_packet(packet, SERIAL, end, position)
     }
 
     pub fn finish(mut self) -> io::Result<Finished<W>> {
@@ -149,6 +154,42 @@ fn waveform(peaks: &[u16]) -> Vec<u8> {
             (peak as f32 / loudest * 100.0) as u8
         })
         .collect()
+}
+
+/// Writes a part of a voice note as a file of its own; the places are parts
+/// of its length, from 0 to 1.
+pub fn cut<R: Read + Seek, W: Write>(file: R, to: W, from: f32, until: f32) -> io::Result<Finished<W>> {
+    let samples = decode(file)?;
+    let at = |part: f32| ((part.clamp(0.0, 1.0) * samples.len() as f32) as usize).min(samples.len());
+    let kept = samples.get(at(from)..at(until)).filter(|kept| !kept.is_empty());
+    let kept = kept.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing is left"))?;
+    let mut writer = VoiceWriter::new(to)?;
+    for part in kept.chunks(FRAME) {
+        let mut frame = [0; FRAME];
+        frame[..part.len()].copy_from_slice(part);
+        writer.write(&frame)?;
+    }
+    writer.finish()
+}
+
+/// Version 0.1.0 wrote a wrong length into its voice notes, which phones then
+/// refused to play. Returns the file put right, or nothing if it is fine.
+pub fn repaired(mut file: Vec<u8>) -> Option<Vec<u8>> {
+    // The first page holds the 19 bytes of the head, the second the tags.
+    const PAGE: usize = 28 + 19;
+    const TAGS: usize = PAGE + 28;
+    const WRONG: &[u8] = b"OpusTags\x06\0\0\0RustyWhats\0\0\0\0";
+    let end = TAGS + WRONG.len();
+    if !file.get(PAGE..)?.starts_with(b"OggS") || file.get(TAGS..end)? != WRONG {
+        return None;
+    }
+    file[TAGS + 8] = VENDOR.len() as u8;
+    file[PAGE + 22..PAGE + 26].fill(0);
+    let sum = file[PAGE..end].iter().fold(0u32, |sum, byte| {
+        (0..8).fold(sum ^ u32::from(*byte) << 24, |sum, _| if sum >> 31 == 1 { sum << 1 ^ 0x04C1_1DB7 } else { sum << 1 })
+    });
+    file[PAGE + 22..PAGE + 26].copy_from_slice(&sum.to_le_bytes());
+    Some(file)
 }
 
 /// Decodes a whole voice note to mono samples at [`RATE`].

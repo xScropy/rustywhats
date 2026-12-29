@@ -6,10 +6,12 @@ use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::wacore::reporting_token::extract_message_secret;
 use whatsapp_rust::wacore::types::message::AddressingMode;
 use whatsapp_rust::wacore_binary::JidExt;
-use whatsapp_rust::Jid;
+use whatsapp_rust::wacore::event::decrypt_event_response_with_secret;
+use whatsapp_rust::{EventResponseType, Jid};
 
 use super::convert;
 use super::session::{Shared, now};
+use crate::store::Kind;
 use crate::text::parts;
 
 pub(super) struct Vote {
@@ -31,7 +33,8 @@ struct Known {
 }
 
 pub(super) fn is_vote(item: &InboundMessage) -> bool {
-    item.message.get_base_message().poll_update_message.is_set()
+    let base = item.message.get_base_message();
+    base.poll_update_message.is_set() || base.enc_event_response_message.is_set()
 }
 
 async fn known(shared: &Shared, client: &Client, message_id: i64) -> Option<Known> {
@@ -50,8 +53,34 @@ async fn known(shared: &Shared, client: &Client, message_id: i64) -> Option<Know
     } else {
         client.pn()?.to_non_ad()
     };
-    let (most, options) = parts::poll(&media.extra)?;
+    let answers = if target.kind == Kind::Event { parts::event_answers() } else { media.extra };
+    let (most, options) = parts::poll(&answers)?;
     Some(Known { chat, remote_id: target.remote_id, creator, secret, options, most })
+}
+
+/// The answers to an event, in the order they are shown.
+const ANSWERS: [EventResponseType; 3] = [EventResponseType::GOING, EventResponseType::MAYBE, EventResponseType::NOT_GOING];
+
+/// Someone's answer to an event, unlocked.
+async fn answer(shared: &Shared, client: &Client, item: &InboundMessage) -> Option<Vote> {
+    let update = item.message.get_base_message().enc_event_response_message.as_option()?;
+    let source = &item.info.source;
+    let (chat, event) = (convert::chat_address(&source.chat)?, update.event_creation_message_key.as_option()?.id.clone()?);
+    let (place, id) = (chat.clone(), event.clone());
+    let message_id = shared.store(move |store| store.find_remote(&place, &id)).await.ok()??;
+    let known = known(shared, client, message_id).await?;
+    let unlock = |creator: &Jid, sender: &Jid| {
+        let (payload, iv) = (update.enc_payload.as_deref()?, update.enc_iv.as_deref()?);
+        let (creator, sender) = (creator.to_non_ad_string(), sender.to_non_ad_string());
+        decrypt_event_response_with_secret(payload, iv, &known.secret, &event, &creator, &sender).ok()
+    };
+    // Which of their addresses it was locked with depends on the chat.
+    let others = [Some(&source.sender), source.sender_alt.as_ref()];
+    let found = others.into_iter().flatten().find_map(|sender| unlock(&known.creator, sender))?;
+    let choices = ANSWERS.iter().position(|answer| Some(*answer) == found.response).into_iter().collect();
+    let voter = if source.is_from_me { "me".into() } else { source.sender.to_non_ad_string() };
+    let time = found.timestamp_ms.map_or(item.info.timestamp.as_secs(), |ms| ms / 1000);
+    Some(Vote { chat, poll: event, voter, choices, time })
 }
 
 /// The votes among newly arrived messages, unlocked. One for a poll that is
@@ -60,6 +89,13 @@ pub(super) async fn votes(shared: &Shared, client: &Client, batch: &[InboundMess
     let mut found = Vec::new();
     for item in batch {
         let base = item.message.get_base_message();
+        if base.enc_event_response_message.is_set() {
+            match answer(shared, client, item).await {
+                Some(vote) => found.push(vote),
+                None => shared.diary.note(format_args!("an answer to an event could not be read")),
+            }
+            continue;
+        }
         let Some(update) = base.poll_update_message.as_option() else { continue };
         let vote = async {
             let key = update.poll_creation_message_key.as_option()?;
@@ -97,7 +133,14 @@ pub(super) async fn vote(shared: &Shared, client: &Client, message_id: i64, choi
     if !client.is_logged_in() {
         return Err("Not connected. Try again in a moment.".into());
     }
-    let known = known(shared, client, message_id).await.ok_or("Vote in this poll on your phone.")?;
+    let known = known(shared, client, message_id).await.ok_or("Answer this one on your phone.")?;
+    if shared.store(move |store| store.target(message_id)).await?.kind == Kind::Event {
+        let answer = choices.first().and_then(|at| ANSWERS.get(*at)).ok_or("Choose another answer instead.")?;
+        let sent = client.events().respond_raw(known.chat.clone(), &known.remote_id, &known.creator, &known.secret, *answer, None).await;
+        sent.map_err(|_| "Your answer was not sent.")?;
+        let chat = known.chat.to_non_ad_string();
+        return shared.store(move |store| store.vote(&chat, &known.remote_id, "me", &choices, now())).await;
+    }
     if known.most > 0 && choices.len() > known.most as usize {
         return Err(format!("You can choose up to {}.", known.most));
     }

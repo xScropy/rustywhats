@@ -37,6 +37,9 @@ impl App {
             group.rights = super::super::group::ALL_RIGHTS;
         }
         let name = self.chats.iter().find(|chat| chat.id == chat_id).map(|chat| chat.name.clone());
+        if let Some(page) = self.about.as_mut().filter(|page| page.chat_id == chat_id && page.editing.is_none()) {
+            page.group = group.clone();
+        }
         if let Some(page) = self.group.as_mut().filter(|page| page.chat_id == chat_id) {
             page.group = group;
             page.title = name.unwrap_or(std::mem::take(&mut page.title));
@@ -69,6 +72,10 @@ impl App {
                 unsafe {
                     let _ = SetFocus(Some(self.field.hwnd));
                 }
+            }
+            Press::About => {
+                self.open_about();
+                return Ok(());
             }
             Press::Link => self.change_group(chat_id, GroupChange::Link),
             Press::Leave => self.modal = Some(Modal::ConfirmLeave { chat_id, name: page.title.clone() }),
@@ -182,14 +189,20 @@ impl App {
         match press {
             poll::Press::Close => self.close_poll()?,
             poll::Press::Line(at) => return self.write_line(at),
-            poll::Press::Many => page.many = !page.many,
+            // A quiz has one right answer, so only one can be chosen.
+            poll::Press::Many => (page.many, page.right) = (!page.many, None),
+            poll::Press::Quiz => {
+                (page.many, page.right) = (false, if page.right.is_some() { None } else { Some(0) });
+                self.place_boxes();
+            }
+            poll::Press::Right(line) => page.right = Some(line),
             poll::Press::Send => {
-                let (chat_id, most) = (page.chat_id, u32::from(!page.many));
+                let (chat_id, most, right) = (page.chat_id, u32::from(!page.many), page.right_place());
                 match page.ready() {
                     Err(reason) => self.notice = Some(reason.into()),
                     Ok((question, answers)) => {
                         self.close_poll()?;
-                        self.send_poll(chat_id, question, answers, most);
+                        self.send_poll(chat_id, question, answers, most, right);
                         self.show_newest(chat_id)?;
                     }
                 }
@@ -199,11 +212,12 @@ impl App {
         Ok(())
     }
 
-    fn send_poll(&mut self, chat_id: i64, question: String, answers: Vec<String>, most: u32) {
+    fn send_poll(&mut self, chat_id: i64, question: String, answers: Vec<String>, most: u32, right: Option<usize>) {
         if self.backend.is_some() {
-            return self.tell(Command::Poll { chat_id, question, answers, most });
+            return self.tell(Command::Poll { chat_id, question, answers, most, right });
         }
-        let media = Media { extra: parts::poll_text(most, &answers), ..Default::default() };
+        let extra = right.map_or_else(|| parts::poll_text(most, &answers), |right| parts::quiz_text(right, &answers));
+        let media = Media { extra, ..Default::default() };
         let remote_id = format!("poll-{}", clock::now());
         self.store_locally(NewMessage { chat_id, kind: Kind::Poll, text: question, remote_id, media, ..Default::default() }, None);
     }

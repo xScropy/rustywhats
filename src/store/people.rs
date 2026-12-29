@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::sync::{canonical, chat_for, fallback_name};
+use super::sync::{canonical, chat_for, fallback_name, find_chat};
 use super::{Result, Store};
 use crate::text::direction::normalize_for_search;
 
@@ -64,6 +64,16 @@ impl Store {
         Ok(found.unwrap_or(Person { jid, ..Default::default() }))
     }
 
+    /// Whoever a call is with, which may be a whole group.
+    pub fn caller(&self, jid: &str) -> Result<Person> {
+        let person = self.person(jid)?;
+        if !person.jid.ends_with("@g.us") {
+            return Ok(person);
+        }
+        let name = self.connection.query_row("SELECT name FROM chats WHERE jid = ?1", [&person.jid], |row| row.get(0));
+        Ok(Person { saved_name: name.optional()?.unwrap_or_else(|| "Group".into()), ..person })
+    }
+
     /// People whose name, username or number contains `query`.
     pub fn find_people(&self, query: &str, limit: usize) -> Result<Vec<Person>> {
         let wanted = normalize_for_search(query.trim().trim_start_matches('@'));
@@ -103,7 +113,16 @@ impl Store {
     /// The chat with this person, created if there is none yet.
     pub fn open_person(&mut self, jid: &str) -> Result<i64> {
         let jid = canonical(&self.connection, jid)?;
-        chat_for(&self.connection, &jid, false)
+        if let Some(id) = find_chat(&self.connection, &jid)? {
+            return Ok(id);
+        }
+        let id = chat_for(&self.connection, &jid, false)?;
+        // What you chose for every new chat.
+        self.connection.execute(
+            "UPDATE chats SET lasts = coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE name = 'account.lasts'), 0) WHERE id = ?1",
+            [id],
+        )?;
+        Ok(id)
     }
 
     /// The linked account's own address.

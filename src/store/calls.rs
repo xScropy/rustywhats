@@ -80,6 +80,6 @@ impl Store {
                 Ok((row.get(0)?, call))
             })?
             .collect::<Result<_>>()?;
-        rows.into_iter().map(|(jid, call)| Ok(Call { person: self.person(&jid)?, ..call })).collect()
+        rows.into_iter().map(|(jid, call)| Ok(Call { person: self.caller(&jid)?, ..call })).collect()
     }
 }

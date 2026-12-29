@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, ID2D1Brush, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{BOOL, Interface, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use std::ops::Range;
@@ -19,10 +19,16 @@ use crate::text::mentions::{self, Mention};
 use crate::text::direction::{Direction, for_display, paragraph_direction, paragraphs};
 
 const UNBOUNDED: f32 = 100_000.0;
+pub const USUAL_FONT: &str = "Segoe UI";
+/// Those worth offering, where Windows has them; all write Arabic well.
+pub const FONTS: [&str; 9] =
+    [USUAL_FONT, "Tahoma", "Arial", "Calibri", "Dubai", "Sakkal Majalla", "Simplified Arabic", "Traditional Arabic", "Times New Roman"];
 
 #[derive(Clone)]
 pub struct TextEngine {
     factory: IDWriteFactory,
+    /// What people write, which may be larger than the rest.
+    words: IDWriteTextFormat,
     body: IDWriteTextFormat,
     strong: IDWriteTextFormat,
     small: IDWriteTextFormat,
@@ -45,6 +51,18 @@ pub enum Style {
 pub mod icon {
     pub const MICROPHONE: &str = "\u{E720}";
     pub const SEND: &str = "\u{E724}";
+    pub const CLEAR: &str = "\u{E894}";
+    pub const BLUR: &str = "\u{E727}";
+    pub const STOP: &str = "\u{E71A}";
+    pub const SCREEN: &str = "\u{E7F4}";
+    pub const PLACE: &str = "\u{E707}";
+    pub const FLOAT: &str = "\u{E8A7}";
+    pub const NARROW: &str = "\u{E71C}";
+    pub const MENU: &str = "\u{E700}";
+    pub const MORE: &str = "\u{E712}";
+    pub const COLUMN: &str = "\u{E90D}";
+    pub const FILE: &str = "\u{E8A5}";
+    pub const HEADPHONES: &str = "\u{E7F6}";
     pub const PLAY: &str = "\u{E768}";
     /// The same shape, filled.
     pub const PLAY_FULL: &str = "\u{F5B0}";
@@ -88,6 +106,7 @@ pub mod icon {
     pub const TURN: &str = "\u{E7AD}";
     pub const UNDO: &str = "\u{E7A7}";
     pub const EXIT: &str = "\u{F3B1}";
+    pub const LABEL: &str = "\u{E8EC}";
     pub const POLL: &str = "\u{E9D5}";
     pub const ADMIN: &str = "\u{EA18}";
     pub const UNPIN: &str = "\u{E77A}";
@@ -96,6 +115,8 @@ pub mod icon {
     pub const UNREAD: &str = "\u{E715}";
     pub const DETAILS: &str = "\u{E946}";
     pub const BLOCK: &str = "\u{E733}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const PASTE: &str = "\u{E77F}";
     pub const COPY: &str = "\u{E8C8}";
     pub const QUOTE: &str = "\u{E9B2}";
     pub const FORWARD: &str = "\u{E72D}";
@@ -141,6 +162,23 @@ struct PlacedLink {
 
 impl TextEngine {
     pub fn new(font_size: f32) -> Result<Self> {
+        Self::with(font_size, USUAL_FONT, font_size)
+    }
+
+    /// Whether Windows has a font of this name.
+    pub fn has_font(&self, name: &str) -> bool {
+        let mut fonts = None;
+        let (mut index, mut exists) = (0, BOOL(0));
+        unsafe {
+            let found = self.factory.GetSystemFontCollection(&mut fonts, false).is_ok();
+            found && fonts.is_some_and(|fonts| fonts.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_ok()) && exists.as_bool()
+        }
+    }
+
+    /// With a font of your choice, and messages in a size of their own.
+    pub fn with(font_size: f32, family: &str, words: f32) -> Result<Self> {
+        let family = HSTRING::from(family);
+        let family = PCWSTR(family.as_ptr());
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let format = |family: PCWSTR, weight, size| {
@@ -154,14 +192,15 @@ impl TextEngine {
                     w!("ar"),
                 )
             };
-            let body = format(w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, font_size)?;
-            let strong = format(w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, font_size)?;
-            let small = format(w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, (font_size * 0.78).round())?;
+            let body = format(family, DWRITE_FONT_WEIGHT_NORMAL, font_size)?;
+            let words = format(family, DWRITE_FONT_WEIGHT_NORMAL, words)?;
+            let strong = format(family, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_size)?;
+            let small = format(family, DWRITE_FONT_WEIGHT_NORMAL, (font_size * 0.78).round())?;
             let icon = format(icon_font(&factory)?, DWRITE_FONT_WEIGHT_NORMAL, font_size + 2.0)?;
-            body.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            words.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
             let emoji = match emoji_font::get(&factory) {
                 Some(font) => {
-                    for format in [&body, &strong, &small] {
+                    for format in [&words, &body, &strong, &small] {
                         format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&font.fallback)?;
                     }
                     factory.CreateTextFormat(
@@ -176,7 +215,7 @@ impl TextEngine {
                 }
                 None => format(w!("Segoe UI Emoji"), DWRITE_FONT_WEIGHT_NORMAL, font_size + 11.0)?,
             };
-            Ok(Self { factory, body, strong, small, icon, emoji })
+            Ok(Self { factory, words, body, strong, small, icon, emoji })
         }
     }
 
@@ -288,7 +327,7 @@ impl TextEngine {
             let layout = unsafe {
                 let layout =
                     self.factory
-                        .CreateTextLayout(&units, &self.body, max_width, UNBOUNDED)?;
+                        .CreateTextLayout(&units, &self.words, max_width, UNBOUNDED)?;
                 layout.SetReadingDirection(match paragraph.direction {
                     Direction::Ltr => DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
                     Direction::Rtl => DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,

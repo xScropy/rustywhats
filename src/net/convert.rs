@@ -15,7 +15,7 @@ use crate::store::statuses;
 use crate::text::files::{mime_type, safe_name};
 use crate::text::links::first_web;
 use crate::store::sync::{ChatState, Incoming};
-use crate::link::{Document, Photo, Video, Voice};
+use crate::link::{Document, NewEvent, Photo, Video, VideoLook, Voice};
 use crate::store::{Kind, Media, Quote, Status};
 
 struct Content {
@@ -52,15 +52,15 @@ fn content(message: &wa::Message) -> Option<Content> {
     } else if is_poll {
         Kind::Poll
     } else if base.event_message.is_set() {
-        Kind::Other
+        Kind::Event
     } else {
         return None;
     };
     let text = match kind {
-        Kind::Contact | Kind::Location | Kind::Poll => words(base),
+        Kind::Contact | Kind::Location | Kind::Poll | Kind::Event => words(base),
         _ => base.get_caption().unwrap_or_default().to_owned(),
     };
-    let payload = if kind == Kind::Poll { with_secret(message).encode_to_vec() } else { base.encode_to_vec() };
+    let payload = if matches!(kind, Kind::Poll | Kind::Event) { with_secret(message).encode_to_vec() } else { base.encode_to_vec() };
     Some(Content { kind, text, payload: Some(payload) })
 }
 
@@ -104,7 +104,7 @@ pub fn as_new(message: &wa::Message) -> wa::Message {
 }
 
 /// A new poll, with the secret its votes will be locked with.
-pub fn poll(question: &str, answers: &[String], most: u32) -> wa::Message {
+pub fn poll(question: &str, answers: &[String], most: u32, right: Option<usize>) -> wa::Message {
     let mut poll = wa::message::PollCreationMessage::default();
     poll.name = Some(question.to_owned());
     poll.selectable_options_count = Some(most);
@@ -114,6 +114,13 @@ pub fn poll(question: &str, answers: &[String], most: u32) -> wa::Message {
         option
     };
     poll.options = answers.iter().map(option).collect();
+    poll.poll_content_type = Some(wa::message::PollContentType::TEXT);
+    if let Some(right) = right.and_then(|right| answers.get(right)) {
+        let mut answer = option(right);
+        answer.option_hash = Some(hex(&whatsapp_rust::wacore::poll::compute_option_hash(right)));
+        poll.poll_type = Some(wa::message::PollType::QUIZ);
+        poll.correct_answer = MessageField::some(answer);
+    }
     let mut message = wa::Message::default();
     // As WhatsApp itself does: the newer form for a single answer.
     if most == 1 {
@@ -121,6 +128,25 @@ pub fn poll(question: &str, answers: &[String], most: u32) -> wa::Message {
     } else {
         message.poll_creation_message = MessageField::some(poll);
     }
+    new_secret(&mut message);
+    message
+}
+
+/// A new event, with the secret its answers will be locked with.
+pub fn event(event: &NewEvent) -> wa::Message {
+    let mut part = wa::message::EventMessage::default();
+    part.name = Some(event.name.clone());
+    part.description = Some(event.about.clone()).filter(|text| !text.is_empty());
+    part.start_time = Some(event.start);
+    part.end_time = Some(event.end).filter(|end| *end > 0);
+    part.is_canceled = Some(false);
+    if !event.place.is_empty() {
+        let mut place = wa::message::LocationMessage::default();
+        place.name = Some(event.place.clone());
+        part.location = MessageField::some(place);
+    }
+    let mut message = wa::Message::default();
+    message.event_message = MessageField::some(part);
     new_secret(&mut message);
     message
 }
@@ -134,6 +160,11 @@ pub fn new_secret(message: &mut wa::Message) {
 pub fn words(base: &wa::Message) -> String {
     if let Some(poll) = poll_of(base) {
         return poll.name.clone().unwrap_or_default();
+    }
+    if let Some(event) = base.event_message.as_option() {
+        let place = event.location.as_option().and_then(|place| place.name.clone().or_else(|| place.address.clone()));
+        let about = [event.description.as_deref(), event.join_link.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        return parts::event_words(event.name.as_deref().unwrap_or("Event"), &place.unwrap_or_default(), &about);
     }
     if let Some(place) = base.location_message.as_option() {
         return place.name.clone().or_else(|| place.address.clone()).unwrap_or_default();
@@ -180,7 +211,14 @@ pub fn details(message: &wa::Message) -> (Option<Vec<u8>>, Media) {
     }
     if let Some(poll) = poll_of(base) {
         let options: Vec<String> = poll.options.iter().filter_map(|option| option.option_name.clone()).collect();
-        media.extra = parts::poll_text(poll.selectable_options_count.unwrap_or(0), &options);
+        let right = poll.correct_answer.as_option().and_then(|answer| answer.option_name.as_ref());
+        media.extra = match right.and_then(|right| options.iter().position(|option| option == right)) {
+            Some(right) => parts::quiz_text(right, &options),
+            None => parts::poll_text(poll.selectable_options_count.unwrap_or(0), &options),
+        };
+    } else if let Some(event) = base.event_message.as_option() {
+        let (start, end) = (event.start_time.unwrap_or(0), event.end_time.unwrap_or(0));
+        media.extra = parts::event_text(start, end, event.is_canceled == Some(true));
     } else if let Some(place) = base.location_message.as_option() {
         media.extra = parts::place_text(place.degrees_latitude.unwrap_or(0.0), place.degrees_longitude.unwrap_or(0.0));
         media.title = place.name.clone().unwrap_or_else(|| "Location".into());
@@ -318,13 +356,42 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// People of your contacts; one goes in another form than several.
+pub fn cards(cards: &[Card]) -> wa::Message {
+    let one = |card: &Card| {
+        let mut part = wa::message::ContactMessage::default();
+        part.display_name = Some(card.name.clone());
+        part.vcard = Some(parts::to_vcard(card));
+        part
+    };
+    let mut message = wa::Message::default();
+    match cards {
+        [card] => message.contact_message = MessageField::some(one(card)),
+        cards => {
+            let mut all = wa::message::ContactsArrayMessage::default();
+            all.display_name = Some(format!("{} contacts", cards.len()));
+            all.contacts = cards.iter().map(one).collect();
+            message.contacts_array_message = MessageField::some(all);
+        }
+    }
+    message
+}
+
+pub fn place(latitude: f64, longitude: f64) -> wa::Message {
+    let mut part = wa::message::LocationMessage::default();
+    (part.degrees_latitude, part.degrees_longitude) = (Some(latitude), Some(longitude));
+    let mut message = wa::Message::default();
+    message.location_message = MessageField::some(part);
+    message
+}
+
 /// A sticker made here, before it is uploaded.
-pub fn sticker() -> wa::Message {
+pub fn sticker(moves: bool) -> wa::Message {
     let mut part = wa::message::StickerMessage::default();
     part.mimetype = Some("image/webp".into());
     part.width = Some(crate::sticker::SIDE);
     part.height = Some(crate::sticker::SIDE);
-    part.is_animated = Some(false);
+    part.is_animated = Some(moves);
     let mut message = wa::Message::default();
     message.sticker_message = MessageField::some(part);
     message
@@ -366,7 +433,14 @@ pub fn video(video: &Video) -> wa::Message {
     part.height = Some(video.height);
     part.file_length = Some(video.size);
     let mut message = wa::Message::default();
-    message.video_message = MessageField::some(part);
+    match video.look {
+        VideoLook::Usual => message.video_message = MessageField::some(part),
+        VideoLook::Gif => {
+            part.gif_playback = Some(true);
+            message.video_message = MessageField::some(part);
+        }
+        VideoLook::Round => message.ptv_message = MessageField::some(part),
+    }
     message
 }
 
@@ -450,6 +524,8 @@ fn in_context(
 pub enum Change {
     React { chat: String, remote_id: String, sender: String, emoji: String, time: i64 },
     Edit { chat: String, remote_id: String, sender: String, text: String },
+    /// Someone put a status of yours into their own.
+    Reshare { remote_id: String, sender: String, time: i64 },
     /// Kept at the top of the chat until this moment; 0 for no longer.
     Pin { chat: String, remote_id: String, until: i64 },
     /// Messages in this chat now stay so many seconds, or always.
@@ -467,9 +543,20 @@ fn change(message: &wa::Message, chat: String, sender: String, time: i64) -> Opt
     use wa::message::protocol_message::Type;
     let base = message.get_base_message();
     if let Some(reaction) = base.reaction_message.as_option() {
-        let remote_id = reaction.key.as_option()?.id.clone()?;
+        let key = reaction.key.as_option()?;
+        let remote_id = key.id.clone()?;
+        // One to a status may arrive in the person's own chat.
+        let chat = if key.remote_jid.as_deref() == Some(statuses::CHAT) { statuses::CHAT.into() } else { chat };
         let time = reaction.sender_timestamp_ms.map_or(time, |ms| ms / 1000);
         return Some(Change::React { chat, remote_id, sender, emoji: reaction.text.clone().unwrap_or_default(), time });
+    }
+    if let Some(notice) = base.status_notification_message.as_option() {
+        use wa::message::status_notification_message::StatusNotificationType;
+        if notice.r#type != Some(StatusNotificationType::STATUS_RESHARE) || sender == "me" {
+            return None;
+        }
+        let remote_id = notice.original_message_key.as_option()?.id.clone()?;
+        return Some(Change::Reshare { remote_id, sender, time });
     }
     if let Some(pin) = base.pin_in_chat_message.as_option() {
         let remote_id = pin.key.as_option()?.id.clone()?;
@@ -507,6 +594,14 @@ fn quote(message: &wa::Message, own: &[String]) -> Option<Quote> {
         sender_name: String::new(),
         text: if found.text.is_empty() { label.to_owned() } else { found.text },
     })
+}
+
+/// The message a comment is about. Its words are looked up when it is saved.
+fn commented(target: &wa::MessageKey, own: &[String]) -> Option<Quote> {
+    let sender = target.participant.as_deref().and_then(parse_address).unwrap_or_default();
+    let is_mine = target.from_me == Some(true) || own.contains(&sender);
+    let sender = if is_mine { "me".into() } else { sender };
+    Some(Quote { remote_id: target.id.clone()?, sender, sender_name: String::new(), text: String::new() })
 }
 
 /// The address without its device part, for chats this app shows: people and
@@ -566,7 +661,7 @@ pub fn live_message(inbound: &InboundMessage, own: &[String]) -> Option<Incoming
         payload: content.payload,
         thumb,
         media,
-        quote: quote(&inbound.message, own),
+        quote: quote(&inbound.message, own).or_else(|| commented(inbound.comment_target.as_deref()?, own)),
         forwarded: inbound.message.is_forwarded(),
         mentions: mentions(&inbound.message),
         unread: !source.is_from_me && !is_status,
@@ -717,8 +812,8 @@ fn history_message(item: &wa::WebMessageInfo, chat: &str, is_group: bool, own: &
     let key = item.key.as_option()?;
     let message = item.message.as_option()?;
     let content = match &item.message_secret {
-        // History keeps a poll's secret beside it.
-        Some(secret) if poll_of(message.get_base_message()).is_some() => {
+        // History keeps the secret of a poll or event beside it.
+        Some(secret) if poll_of(message.get_base_message()).is_some() || message.get_base_message().event_message.is_set() => {
             let mut whole = message.get_base_message().clone();
             whole.message_context_info.get_or_insert_default().message_secret = Some(secret.clone());
             content(&whole)?
@@ -901,6 +996,7 @@ mod tests {
     #[test]
     fn a_video_keeps_its_preview_length_and_size() {
         let sent = Video {
+            look: VideoLook::Usual,
             path: "x.mp4".into(),
             caption: "شوف".into(),
             preview: vec![1],
@@ -931,7 +1027,7 @@ mod tests {
     #[test]
     fn a_sticker_is_sent_again_without_its_old_reply() {
         let asked = Quote { remote_id: "9".into(), sender: PHONE.into(), sender_name: String::new(), text: "q".into() };
-        let mut first = sticker();
+        let mut first = sticker(false);
         first.sticker_message.as_option_mut().unwrap().file_sha256 = Some(vec![0xAB, 0x01]);
         assert_eq!(details(&first).1.hash, "ab01");
         let again = sticker_again(&with_context(first, Some((&asked, PHONE)), &[])).unwrap();
@@ -984,16 +1080,30 @@ mod tests {
     }
 
     #[test]
+    fn a_quiz_and_an_event_made_here_read_like_ones_received() {
+        let answers = ["ليبيا".to_owned(), "مصر".to_owned()];
+        let quiz = poll("فين الأهرامات؟", &answers, 1, Some(1));
+        assert_eq!(parts::quiz(&details(&quiz).1.extra), Some(1));
+        let made = NewEvent { name: "عيد ميلاد".into(), place: "البيت".into(), about: "هات كيك".into(), start: 5_000, end: 0 };
+        let message = event(&made);
+        let found = content(&message).unwrap();
+        assert_eq!((found.kind, found.text.as_str()), (Kind::Event, "عيد ميلاد\n📍 البيت\nهات كيك"));
+        assert_eq!(parts::event(&details(&message).1.extra), Some((5_000, 0, false)));
+        let kept = decode(&found.payload.unwrap()).unwrap();
+        assert!(extract_message_secret(&kept).is_some(), "answers are locked with it");
+    }
+
+    #[test]
     fn a_poll_made_here_reads_like_one_received() {
         let answers = ["بيتزا".to_owned(), "كشري".to_owned()];
         for most in [0, 1] {
-            let message = poll("فين؟", &answers, most);
+            let message = poll("فين؟", &answers, most, None);
             let found = content(&message).unwrap();
             assert_eq!((found.kind, found.text.as_str()), (Kind::Poll, "فين؟"));
             assert_eq!(details(&message).1.extra, format!("{most}\nبيتزا\nكشري"));
             assert_eq!(extract_message_secret(&message).unwrap().len(), 32);
         }
-        let secrets = [0, 0].map(|most| extract_message_secret(&poll("a", &answers, most)).unwrap().to_vec());
+        let secrets = [0, 0].map(|most| extract_message_secret(&poll("a", &answers, most, None)).unwrap().to_vec());
         assert_ne!(secrets[0], secrets[1]);
     }
 
@@ -1056,7 +1166,7 @@ mod tests {
         let mut sound = wa::message::AudioMessage::default();
         sound.seconds = Some(3);
         sound.direct_path = Some("/v".into());
-        let mut message = sticker();
+        let mut message = sticker(false);
         assert!(details(&message).1.seconds == 0 && sticker_sound(&message).is_none());
         message.sticker_message.as_option_mut().unwrap().audio =
             Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(sound)));
@@ -1134,6 +1244,55 @@ mod tests {
         );
         assert_eq!(read(&protocol(Type::REVOKE, None)), Some(Change::Revoke { chat, remote_id, sender }));
         assert_eq!(read(&wa::Message::text("hello")), None);
+    }
+
+    #[test]
+    fn what_people_do_with_a_status_is_kept_with_it() {
+        use wa::message::status_notification_message::StatusNotificationType as Type;
+        let key = || {
+            MessageField::some(make(|key: &mut wa::MessageKey| {
+                key.id = Some("7".into());
+                key.remote_jid = Some(statuses::CHAT.into());
+            }))
+        };
+        let reaction = make(|reaction: &mut wa::message::ReactionMessage| {
+            reaction.key = key();
+            reaction.text = Some("💚".into());
+        });
+        let reaction = make(|message: &mut wa::Message| message.reaction_message = MessageField::some(reaction));
+        let (sender, remote_id) = (PHONE.to_owned(), "7".to_owned());
+        assert_eq!(
+            change(&reaction, PHONE.into(), sender.clone(), 5),
+            Some(Change::React { chat: statuses::CHAT.into(), remote_id: remote_id.clone(), sender: sender.clone(), emoji: "💚".into(), time: 5 })
+        );
+        let notice = |kind| {
+            let notice = make(|notice: &mut wa::message::StatusNotificationMessage| {
+                notice.original_message_key = key();
+                notice.r#type = Some(kind);
+            });
+            let message = make(|message: &mut wa::Message| message.status_notification_message = MessageField::some(notice));
+            assert!(content(&message).is_none(), "not a message of its own");
+            change(&message, PHONE.into(), PHONE.into(), 5)
+        };
+        assert_eq!(notice(Type::STATUS_RESHARE), Some(Change::Reshare { remote_id, sender, time: 5 }));
+        assert_eq!(notice(Type::STATUS_ADD_YOURS), None);
+    }
+
+    #[test]
+    fn people_places_and_videos_sent_from_here_read_back_the_same() {
+        let card = |id: u32| Card { name: format!("أ{id}"), number: format!("+20100000000{id}"), jid: format!("20100000000{id}@s.whatsapp.net") };
+        for all in [vec![card(1)], vec![card(1), card(2)]] {
+            let message = cards(&all);
+            assert_eq!(content(&message).unwrap().kind, Kind::Contact);
+            assert_eq!(parts::cards(&details(&message).1.extra), all);
+        }
+        let message = place(30.0444, 31.2357);
+        assert_eq!((content(&message).unwrap().kind, details(&message).1.extra.as_str()), (Kind::Location, "30.044400,31.235700"));
+        let film = |look| video(&Video { look, path: "x.mp4".into(), caption: String::new(), preview: vec![1], seconds: 3, width: 4, height: 4, size: 9 });
+        assert!(film(VideoLook::Gif).video_message.as_option().unwrap().gif_playback == Some(true));
+        let round = film(VideoLook::Round);
+        assert!(round.ptv_message.is_set() && content(&round).unwrap().kind == Kind::Video && details(&round).1.seconds == 3);
+        assert!(super::super::files::kind(&round).is_some() && !super::super::files::is_uploaded(&round));
     }
 
     #[test]

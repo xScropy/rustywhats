@@ -51,6 +51,6 @@ fn read(store: &mut Store, key: &Key) -> crate::store::Result<(Option<Vec<u8>>, 
                 None => store.thumb(*id)?,
             }, false)
         }
-        Key::Large(file) | Key::Portrait(file) | Key::StickerFile(file) => (std::fs::read(file).ok(), false),
+        Key::Large(file) | Key::Back(file) | Key::Portrait(file) | Key::StickerFile(file) => (std::fs::read(file).ok(), false),
     })
 }

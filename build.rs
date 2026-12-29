@@ -25,7 +25,26 @@ fn main() {
     let path = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets this")).join("rustywhats.res");
     std::fs::write(&path, file).expect("the build folder is writable");
     println!("cargo:rustc-link-arg-bins={}", path.display());
+    // Setup uses the dialogs of today's Windows, which a program asks for here.
+    let mut file = entry(0, 0, &[]);
+    file.extend(entry(24, 1, MANIFEST.as_bytes()));
+    let path = path.with_file_name("setup.res");
+    std::fs::write(&path, file).expect("the build folder is writable");
+    println!("cargo:rustc-link-arg-bin=rustywhats-setup={}", path.display());
+    println!("cargo:rustc-link-arg-bin=rustywhats-setup=/MANIFEST:NO");
 }
+
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+  </requestedPrivileges></security></trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>
+    <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+  </windowsSettings></application>
+  <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+    version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+</assembly>"#;
 
 /// One resource with its header, padded to four bytes.
 fn entry(kind: u16, id: u16, data: &[u8]) -> Vec<u8> {

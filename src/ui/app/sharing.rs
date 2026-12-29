@@ -3,8 +3,9 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::core::Result;
 
-use super::super::forward::{ForwardPage, MOST, Press};
+use super::super::forward::{ForwardPage, Press};
 use super::super::info::InfoPage;
+use super::folders::Naming;
 use super::{App, Event};
 use crate::link::{Command, GroupChange, Update};
 use crate::store::{Status, Store};
@@ -39,7 +40,7 @@ impl App {
         let Some(page) = &mut self.forward else { return };
         match press {
             Press::Close => {
-                let of_people = page.is_of_people() && page.group.is_none();
+                let of_people = page.is_of_people() && page.group.is_none() && !page.for_new && page.share_with.is_none() && page.call.is_none();
                 self.close_page();
                 if of_people {
                     self.back_to_status();
@@ -55,6 +56,27 @@ impl App {
             }
             Press::Send if page.is_of_people() => {
                 let people = page.chosen_people().unwrap_or_default();
+                if let Some(chat_id) = page.share_with {
+                    self.close_page();
+                    let notifier = self.notifier.clone();
+                    self.worker.run(move |store| {
+                        let people = people.iter().map(|jid| store.person(jid)).collect::<crate::store::Result<_>>();
+                        notifier.finish(people.map(|people| Event::Share { chat_id, people }));
+                    });
+                    return;
+                }
+                if let Some(with) = page.call {
+                    self.close_page();
+                    self.call_people(people, with);
+                    return;
+                }
+                if page.for_new {
+                    self.close_page();
+                    if let Err(error) = self.name_folder(Naming::Group(people)) {
+                        self.notice = Some(error.message());
+                    }
+                    return;
+                }
                 if let Some(chat_id) = page.group {
                     self.close_page();
                     if !people.is_empty() {
@@ -67,10 +89,18 @@ impl App {
                 self.back_to_status();
             }
             Press::Chat(chat_id) => {
+                let most = page.most();
                 if !page.toggle(chat_id) {
-                    self.notice = Some(format!("A message can be forwarded to {MOST} chats at a time."));
+                    self.notice = Some(format!("You can choose {most} chats at a time."));
                 }
                 self.redraw();
+            }
+            Press::Send if page.words.is_some() => {
+                let (words, chats) = (page.words.take().unwrap_or_default(), std::mem::take(&mut page.chosen));
+                self.close_page();
+                if let Err(error) = self.send_words(words, &chats) {
+                    self.notice = Some(error.message());
+                }
             }
             Press::Send => {
                 let (messages, plain) = (std::mem::take(&mut page.messages), page.plain);
